@@ -902,4 +902,67 @@ describe("AccountRouter", () => {
 		expect(loaded[0]?.state).toBe("cooldown_timed");
 		expect(warnings.filter(w => w.includes("invalid state"))).toHaveLength(2);
 	});
+
+	test("saveState merges concurrent router-state.json writes (cooldowns + pins) and honors explicit unpin/clearAuth tombstones", () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+
+		// Two concurrent OMP processes initialize AccountRouter before either saves
+		const routerA = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+		const routerB = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// Process A records a 429 cooldown on "work" + pins sess-A and persists
+		const workCooldownUntil = fakeClock.clock.now() + 600_000;
+		routerA.pinSession("sess-A", "work");
+		routerA.recordError(
+			"work",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Quota reached",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: workCooldownUntil,
+			},
+			"gemini",
+		);
+		routerA.saveState();
+
+		// Process B (with stale empty state!) pins sess-B and saves -> MUST preserve sess-A and work's cooldown!
+		fakeClock.advance(1_000);
+		routerB.pinSession("sess-B", "personal");
+		routerB.saveState();
+
+		const reloaded = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+		reloaded.loadState();
+		expect(reloaded.getSessionPin("sess-A")?.profileId).toBe("work");
+		expect(reloaded.getSessionPin("sess-B")?.profileId).toBe("personal");
+		const workCd = reloaded.getCooldowns("work").find(c => c.scope === "counter:gemini");
+		expect(workCd?.state).toBe("cooldown_timed");
+		expect(workCd?.untilMs).toBe(workCooldownUntil);
+
+		// Explicit unpinSession and clearAuthCooldown tombstones are respected on saveState
+		fakeClock.advance(1_000);
+		reloaded.recordError(
+			"personal",
+			classifyAgyError("UNAUTHENTICATED login required", 401, fakeClock.clock.now()),
+			"gemini",
+		);
+		reloaded.saveState();
+
+		fakeClock.advance(1_000);
+		expect(reloaded.clearAuthCooldown("personal")).toBe(true);
+		expect(reloaded.unpinSession("sess-A")).toBe(true);
+		reloaded.saveState();
+
+		const afterTombstones = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+		afterTombstones.loadState();
+		expect(afterTombstones.getSessionPin("sess-A")).toBeUndefined();
+		expect(afterTombstones.getSessionPin("sess-B")?.profileId).toBe("personal");
+		expect(afterTombstones.getCooldowns("personal").find(c => c.scope === "auth")).toBeUndefined();
+		// No leftover .lock files
+		expect(fs.readdirSync(rootDir).filter(f => f.endsWith(".lock"))).toEqual([]);
+	});
 });

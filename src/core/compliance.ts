@@ -30,8 +30,19 @@ export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = "true";
 /** Inbound stdout line frame ceiling (32 MiB) to prevent OOM on malformed frames. */
 export const MAX_STDOUT_FRAME_BYTES = 32 * 1024 * 1024;
 
-/** Outbound ACP prompt frame ceiling (3 MiB; agy silently truncates ~3.82 MiB). */
+/** Outbound ACP prompt frame ceiling (3 MiB; agy stdio frame truncates ~3.82 MiB, applies to images + text). */
 export const MAX_OUTBOUND_FRAME_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Empirically verified on agy acp 1.5.22: agy silently truncates concatenated
+ * `<USER_REQUEST>` text at ~191.4 KiB (`<truncated N bytes>`), amputating trailing
+ * blocks (including the user's actual turn!) if embedded context pushes past it.
+ * Keep combined embedded context + user text well below that cliff.
+ */
+export const MAX_AGY_USER_REQUEST_TEXT_BYTES = 144 * 1024;
+
+/** Dedicated UTF-8 byte ceiling for embedded context resources (compaction + delta). */
+export const MAX_EMBEDDED_CONTEXT_BYTES = 100 * 1024;
 
 /** Native display-card output ceiling (12k chars head + tail) to prevent transcript bloat. */
 export const MAX_DISPLAY_CARD_CHARS = 12_000;

@@ -9,7 +9,13 @@
  * - Enforces the 3 MiB outbound ACP frame ceiling, trimming oldest delta history first.
  */
 
-import { MAX_OUTBOUND_FRAME_BYTES, clipDisplayCardText, fnv1aHex } from "./compliance.ts";
+import {
+	MAX_AGY_USER_REQUEST_TEXT_BYTES,
+	MAX_EMBEDDED_CONTEXT_BYTES,
+	MAX_OUTBOUND_FRAME_BYTES,
+	clipDisplayCardText,
+	fnv1aHex,
+} from "./compliance.ts";
 import type {
 	AcpPromptContentBlock,
 	AssistantMessage,
@@ -27,6 +33,8 @@ export const OVERSIZED_IMAGE_OMITTED_NOTICE =
 
 const DELTA_URI_PREFIX = "omp://session/context-delta/";
 const MAX_OLD_TOOL_RESULT_CHARS = 4_000;
+/** Conservative overhead agy adds when rendering an embeddedContext resource ("Content of <uri>:\n...\n"). */
+const RESOURCE_RENDER_OVERHEAD_BYTES = 128;
 
 const COMPACTION_MARKER_RE =
 	/(?:<summary>[\s\S]*<\/summary>|<compaction(?:_summary)?>|compacted into the following summary|conversation history before this point was compacted|previous conversation summary:)/i;
@@ -48,10 +56,34 @@ export interface BuildCompliantTurnPromptParams {
 	lastSyncedTurnHash?: string;
 	lastCompactionHash?: string;
 	maxFrameBytes?: number;
+	/** Max combined UTF-8 text bytes (embedded context + user text) before trimming context resources. */
+	maxUserRequestTextBytes?: number;
+	/** Max UTF-8 bytes allocated specifically to embedded context resources (compaction + delta). */
+	maxEmbeddedContextBytes?: number;
 }
 
 function measureBlocksBytes(blocks: readonly AcpPromptContentBlock[]): number {
 	return Buffer.byteLength(JSON.stringify(blocks), "utf8");
+}
+
+function measureUserTextBytes(blocks: readonly AcpPromptContentBlock[]): number {
+	let total = 0;
+	for (const block of blocks) {
+		if (block.type === "text") {
+			total += Buffer.byteLength(block.text, "utf8") + 4;
+		}
+	}
+	return total;
+}
+
+function measureEmbeddedResourceBytes(
+	compText: string | undefined,
+	deltaText: string | undefined,
+): number {
+	let total = 0;
+	if (compText) total += Buffer.byteLength(compText, "utf8") + RESOURCE_RENDER_OVERHEAD_BYTES;
+	if (deltaText) total += Buffer.byteLength(deltaText, "utf8") + RESOURCE_RENDER_OVERHEAD_BYTES;
+	return total;
 }
 
 function extractUserBlocks(message: UserMessage): AcpPromptContentBlock[] {
@@ -219,6 +251,14 @@ function composeDeltaText(header: string, entries: readonly string[], omittedCou
 export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams): BuiltTurnPrompt {
 	const messages = params.context.messages;
 	const maxFrameBytes = Math.max(1024, params.maxFrameBytes ?? MAX_OUTBOUND_FRAME_BYTES);
+	const maxUserRequestTextBytes = Math.max(
+		1024,
+		Math.min(maxFrameBytes, params.maxUserRequestTextBytes ?? MAX_AGY_USER_REQUEST_TEXT_BYTES),
+	);
+	const maxEmbeddedContextBytes = Math.max(
+		512,
+		Math.min(maxUserRequestTextBytes, params.maxEmbeddedContextBytes ?? MAX_EMBEDDED_CONTEXT_BYTES),
+	);
 
 	if (messages.length === 0) {
 		return {
@@ -355,8 +395,9 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 		}
 	}
 
-	// 3. Assemble blocks and enforce maxFrameBytes (trim oldest delta history first,
-	//    preserving the latest user turn + images).
+	// 3. Assemble blocks and enforce BOTH the 3 MiB JSON-RPC frame ceiling AND
+	//    agy acp's ~191.4 KiB rendered `<USER_REQUEST>` text ceiling (trimming
+	//    oldest delta history first so the latest user turn + images are NEVER cut off).
 	let truncated = false;
 	let omittedDeltaCount = 0;
 
@@ -376,27 +417,86 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 		activeDeltaEntries.length > 0 ? composeDeltaText(deltaHeader, activeDeltaEntries, 0) : undefined;
 	let currentCompactionText = emitCompactionText;
 	const currentUserBlocks = [...userBlocks];
+	const userTextBytes = measureUserTextBytes(currentUserBlocks);
+
+	const contextExceedsLimits = (
+		frameBytes: number,
+		compText: string | undefined,
+		deltaText: string | undefined,
+	): boolean => {
+		if (frameBytes > maxFrameBytes) return true;
+		const embeddedBytes = measureEmbeddedResourceBytes(compText, deltaText);
+		if (embeddedBytes === 0) return false;
+		if (embeddedBytes > maxEmbeddedContextBytes) return true;
+		if (embeddedBytes + userTextBytes > maxUserRequestTextBytes) return true;
+		return false;
+	};
 
 	let blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
 	let byteLength = measureBlocksBytes(blocks);
 
-	// Step A: Drop oldest delta entries one by one.
-	while (byteLength > maxFrameBytes && activeDeltaEntries.length > 1) {
-		activeDeltaEntries.shift();
-		omittedDeltaCount += 1;
-		truncated = true;
-		currentDeltaText = composeDeltaText(deltaHeader, activeDeltaEntries, omittedDeltaCount);
-		blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
-		byteLength = measureBlocksBytes(blocks);
+	// Step A: Drop oldest delta entries in O(N) by selecting the longest recent suffix
+	// that fits within the tightest byte budget, then refine at most a few entries if JSON
+	// escaping pushes frame bytes slightly over maxFrameBytes (avoids O(N²) BigInt FNV-1a).
+	if (contextExceedsLimits(byteLength, currentCompactionText, currentDeltaText) && activeDeltaEntries.length > 1) {
+		const withoutDelta = assemble(currentCompactionText, undefined, currentUserBlocks);
+		const baseBytes = measureBlocksBytes(withoutDelta);
+		const frameOverhead = measureBlocksBytes([buildResourceBlock("")]) + 64;
+		const compBytes = measureEmbeddedResourceBytes(currentCompactionText, undefined);
+		const maxDeltaTextBytes = Math.min(
+			maxFrameBytes - baseBytes - frameOverhead,
+			maxEmbeddedContextBytes - compBytes - RESOURCE_RENDER_OVERHEAD_BYTES,
+			maxUserRequestTextBytes - userTextBytes - compBytes - RESOURCE_RENDER_OVERHEAD_BYTES,
+		);
+		const headerAndNoteBytes =
+			Buffer.byteLength(deltaHeader, "utf8") +
+			Buffer.byteLength(`[${activeDeltaEntries.length} earlier turn(s) omitted to fit ACP frame limit]\n\n`, "utf8") +
+			4;
+		const entryBudget = Math.max(0, maxDeltaTextBytes - headerAndNoteBytes);
+
+		let keptBytes = 0;
+		let keepStart = activeDeltaEntries.length - 1;
+		const lastEntry = activeDeltaEntries[keepStart] ?? "";
+		keptBytes = Buffer.byteLength(lastEntry, "utf8");
+		while (keepStart > 0) {
+			const candidate = activeDeltaEntries[keepStart - 1] ?? "";
+			const candidateBytes = Buffer.byteLength(candidate, "utf8") + 2;
+			if (keptBytes + candidateBytes > entryBudget) break;
+			keptBytes += candidateBytes;
+			keepStart -= 1;
+		}
+
+		if (keepStart > 0) {
+			omittedDeltaCount += keepStart;
+			activeDeltaEntries = activeDeltaEntries.slice(keepStart);
+			truncated = true;
+			currentDeltaText = composeDeltaText(deltaHeader, activeDeltaEntries, omittedDeltaCount);
+			blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
+			byteLength = measureBlocksBytes(blocks);
+		}
+
+		// Fine trim if JSON string escaping added extra bytes above maxFrameBytes.
+		while (contextExceedsLimits(byteLength, currentCompactionText, currentDeltaText) && activeDeltaEntries.length > 1) {
+			activeDeltaEntries.shift();
+			omittedDeltaCount += 1;
+			truncated = true;
+			currentDeltaText = composeDeltaText(deltaHeader, activeDeltaEntries, omittedDeltaCount);
+			blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
+			byteLength = measureBlocksBytes(blocks);
+		}
 	}
 
-	// Step B: If a single remaining delta entry still overflows, trim its text or drop it.
-	if (byteLength > maxFrameBytes && currentDeltaText !== undefined) {
+	// Step B: If a single remaining delta entry still overflows either cap, trim its head (keep tail) or drop it.
+	if (contextExceedsLimits(byteLength, currentCompactionText, currentDeltaText) && currentDeltaText !== undefined) {
 		truncated = true;
 		const withoutDelta = assemble(currentCompactionText, undefined, currentUserBlocks);
 		const baseBytes = measureBlocksBytes(withoutDelta);
 		const overhead = measureBlocksBytes([buildResourceBlock("")]) + 64;
-		const availableForDelta = maxFrameBytes - baseBytes - overhead;
+		const compBytes = measureEmbeddedResourceBytes(currentCompactionText, undefined);
+		const availableFrame = maxFrameBytes - baseBytes - overhead;
+		const availableEmbedded = maxEmbeddedContextBytes - compBytes - RESOURCE_RENDER_OVERHEAD_BYTES;
+		const availableUserReq = maxUserRequestTextBytes - userTextBytes - compBytes - RESOURCE_RENDER_OVERHEAD_BYTES;
+		const availableForDelta = Math.min(availableFrame, availableEmbedded, availableUserReq);
 
 		if (availableForDelta > 128) {
 			currentDeltaText = truncateUtf8ToBytes(currentDeltaText, availableForDelta, true);
@@ -417,13 +517,17 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 		}
 	}
 
-	// Step C: If still over cap and compaction summary is present, trim or drop compaction summary.
-	if (byteLength > maxFrameBytes && currentCompactionText !== undefined) {
+	// Step C: If still over either cap and compaction summary is present, trim or drop compaction summary.
+	if (contextExceedsLimits(byteLength, currentCompactionText, currentDeltaText) && currentCompactionText !== undefined) {
 		truncated = true;
 		const withoutComp = assemble(undefined, currentDeltaText, currentUserBlocks);
 		const baseBytes = measureBlocksBytes(withoutComp);
 		const overhead = measureBlocksBytes([buildResourceBlock("")]) + 64;
-		const availableForComp = maxFrameBytes - baseBytes - overhead;
+		const deltaBytes = measureEmbeddedResourceBytes(undefined, currentDeltaText);
+		const availableFrame = maxFrameBytes - baseBytes - overhead;
+		const availableEmbedded = maxEmbeddedContextBytes - deltaBytes - RESOURCE_RENDER_OVERHEAD_BYTES;
+		const availableUserReq = maxUserRequestTextBytes - userTextBytes - deltaBytes - RESOURCE_RENDER_OVERHEAD_BYTES;
+		const availableForComp = Math.min(availableFrame, availableEmbedded, availableUserReq);
 
 		if (availableForComp > 128) {
 			currentCompactionText = truncateUtf8ToBytes(currentCompactionText, availableForComp, false);

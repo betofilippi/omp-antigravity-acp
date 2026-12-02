@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { MAX_OUTBOUND_FRAME_BYTES } from "../src/core/compliance.ts";
+import {
+	MAX_AGY_USER_REQUEST_TEXT_BYTES,
+	MAX_EMBEDDED_CONTEXT_BYTES,
+	MAX_OUTBOUND_FRAME_BYTES,
+} from "../src/core/compliance.ts";
 import {
 	DEVELOPER_REMINDER_NOTICE,
 	OVERSIZED_IMAGE_OMITTED_NOTICE,
@@ -419,5 +423,103 @@ describe("buildCompliantTurnPrompt — outbound frame byte ceiling", () => {
 			{ type: "image", data: smallImg, mimeType: "image/png" },
 			{ type: "text", text: OVERSIZED_IMAGE_OMITTED_NOTICE },
 		]);
+	});
+
+	test("bounds cross-provider delta below agy 191.4 KiB <USER_REQUEST> cap while preserving newest turns and user prompt", () => {
+		// Simulate a long 560 KiB cross-provider session (reproduces real agy acp 1.5.22 truncation bug).
+		const messages: OmpContext["messages"] = [];
+		for (let i = 0; i < 140; i++) {
+			messages.push({ role: "user", content: `OLD_USER_${i} ` + "u".repeat(2_000) });
+			messages.push(makeAssistant("anthropic", `OLD_ASST_${i} ` + "a".repeat(2_000)));
+		}
+		messages.push({ role: "user", content: "RECENT_CONTEXT_MARKER_999" });
+		messages.push(makeAssistant("anthropic", "RECENT_ASSISTANT_MARKER_999"));
+		messages.push({ role: "user", content: "LATEST_USER_REQUEST_MUST_SURVIVE" });
+
+		const built = buildCompliantTurnPrompt({
+			context: { messages },
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(built.truncated).toBe(true);
+		const resourceBlocks = built.blocks.filter(b => b.type === "resource");
+		expect(resourceBlocks.length).toBe(1);
+		const resourceText = resourceBlocks[0]?.type === "resource" ? resourceBlocks[0].resource.text : "";
+		expect(Buffer.byteLength(resourceText, "utf8")).toBeLessThanOrEqual(MAX_EMBEDDED_CONTEXT_BYTES);
+		expect(resourceText).not.toContain("OLD_USER_0");
+		expect(resourceText).toContain("RECENT_CONTEXT_MARKER_999");
+		expect(resourceText).toContain("RECENT_ASSISTANT_MARKER_999");
+		expect(built.blocks[built.blocks.length - 1]).toEqual({
+			type: "text",
+			text: "LATEST_USER_REQUEST_MUST_SURVIVE",
+		});
+	});
+
+	test("shrinks or drops embedded delta when user prompt text is large, while allowing large images within 3 MiB frame", () => {
+		// 1. User pastes a 135 KiB prompt alongside a 40 KiB delta -> delta shrinks so combined text <= 144 KiB.
+		const largeUserPrompt = "L".repeat(135 * 1024);
+		const builtTight = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "PRIOR_OLD " + "p".repeat(20_000) },
+					makeAssistant("anthropic", "PRIOR_RECENT_TAIL " + "r".repeat(20_000)),
+					{ role: "user", content: largeUserPrompt },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(builtTight.truncated).toBe(true);
+		let renderedTextBytes = 0;
+		for (const block of builtTight.blocks) {
+			if (block.type === "resource") renderedTextBytes += Buffer.byteLength(block.resource.text, "utf8");
+			if (block.type === "text") renderedTextBytes += Buffer.byteLength(block.text, "utf8");
+		}
+		expect(renderedTextBytes).toBeLessThanOrEqual(MAX_AGY_USER_REQUEST_TEXT_BYTES);
+		expect(builtTight.blocks[builtTight.blocks.length - 1]).toEqual({ type: "text", text: largeUserPrompt });
+
+		// 2. User pastes a 150 KiB prompt -> delta is cleanly dropped so user prompt goes verbatim without truncation.
+		const hugeUserPrompt = "H".repeat(150 * 1024);
+		const builtDropped = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "PRIOR_TURN " + "p".repeat(10_000) },
+					makeAssistant("anthropic", "PRIOR_REPLY"),
+					{ role: "user", content: hugeUserPrompt },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(builtDropped.truncated).toBe(true);
+		expect(builtDropped.blocks).toEqual([{ type: "text", text: hugeUserPrompt }]);
+
+		// 3. Large 1.5 MiB base64 image + 40 KiB delta BOTH survive because image uses 3 MiB frame cap, not text cap.
+		const bigImage = "I".repeat(1_500_000);
+		const builtWithImage = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "PRIOR_FOR_IMAGE " + "x".repeat(30_000) },
+					makeAssistant("anthropic", "PRIOR_IMAGE_REPLY"),
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Analyze this large screenshot" },
+							{ type: "image", data: bigImage, mimeType: "image/png" },
+						],
+					},
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(builtWithImage.truncated).toBe(false);
+		expect(builtWithImage.blocks.some(b => b.type === "resource")).toBe(true);
+		expect(builtWithImage.blocks.some(b => b.type === "image" && b.data === bigImage)).toBe(true);
+		expect(builtWithImage.byteLength).toBeLessThanOrEqual(MAX_OUTBOUND_FRAME_BYTES);
 	});
 });

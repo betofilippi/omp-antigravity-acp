@@ -133,4 +133,63 @@ describe("SessionStore", () => {
 		}
 		expect(store.get("s1")?.profileId).toBe("default");
 	});
+
+	test("multi-process flushSync merges sibling bindings without clobbering, honors delete tombstones, and bounds retention", () => {
+		const dir = makeTempDir();
+		let now = 1_765_000_000_000;
+		const clock = { now: () => now };
+
+		const base = {
+			profileId: "default",
+			profileHash: hashProfilePin("antigravity-native", "default"),
+			cwd: "/repo",
+			modelId: "gemini-4-neon",
+			modelSlug: "gemini-4-neon-xhigh",
+		};
+
+		// Seed initial shared session on disk
+		const seed = new SessionStore({ rootDir: dir, clock });
+		seed.set({ ...base, ompSessionId: "shared", agyConversationId: "agy-shared-1", updatedAtMs: now });
+		seed.flushSync();
+
+		// Two sibling OMP processes open the same store concurrently
+		const procA = new SessionStore({ rootDir: dir, clock });
+		const procB = new SessionStore({ rootDir: dir, clock });
+
+		// Process A writes session-A and updates shared session
+		now += 1_000;
+		procA.set({ ...base, ompSessionId: "sess-A", agyConversationId: "agy-A", updatedAtMs: now });
+		procA.set({ ...base, ompSessionId: "shared", agyConversationId: "agy-shared-A", updatedAtMs: now });
+		procA.flushSync();
+
+		// Process B (opened BEFORE procA flushed!) writes session-B and flushes -> MUST NOT erase sess-A or newer shared!
+		now += 1_000;
+		procB.set({ ...base, ompSessionId: "sess-B", agyConversationId: "agy-B", updatedAtMs: now });
+		procB.flushSync();
+
+		// Both processes' sessions survive on disk, and procA's newer shared binding is preserved
+		const check = new SessionStore({ rootDir: dir, clock });
+		expect(check.get("sess-A")?.agyConversationId).toBe("agy-A");
+		expect(check.get("sess-B")?.agyConversationId).toBe("agy-B");
+		expect(check.get("shared")?.agyConversationId).toBe("agy-shared-A");
+
+		// Live procA.get("sess-B") picks up sibling write from disk transparently
+		expect(procA.get("sess-B")?.agyConversationId).toBe("agy-B");
+
+		// Explicit delete() tombstone removes entry on flushSync without resurrecting it from disk
+		now += 1_000;
+		expect(procA.delete("sess-A")).toBe(true);
+		procA.flushSync();
+		const afterDelete = new SessionStore({ rootDir: dir, clock });
+		expect(afterDelete.get("sess-A")).toBeUndefined();
+		expect(afterDelete.get("sess-B")?.agyConversationId).toBe("agy-B");
+
+		// Bounded retention: maxEntries keeps newest bindings only, and lockfile is cleaned up
+		const bounded = new SessionStore({ rootDir: dir, clock, maxEntries: 2, maxAgeMs: 0 });
+		now += 1_000;
+		bounded.set({ ...base, ompSessionId: "sess-C", agyConversationId: "agy-C", updatedAtMs: now });
+		bounded.flushSync();
+		expect(bounded.list().map(r => r.ompSessionId)).toEqual(["sess-C", "sess-B"]);
+		expect(fs.readdirSync(dir)).toEqual(["sessions.json"]);
+	});
 });

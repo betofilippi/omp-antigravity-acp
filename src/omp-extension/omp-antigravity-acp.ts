@@ -777,6 +777,9 @@ export function createAntigravityExtension(
 			logger: options.logger,
 			statePath: path.join(rootDir, "router-state.json"),
 		});
+	if (!options.accountRouter) {
+		accountRouter.loadState();
+	}
 
 	const hostPool =
 		options.hostPool ??

@@ -17,6 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fnv1aHex, hashProfilePin, redactSecrets } from "./compliance.ts";
 import type { ProfileStore } from "./profiles.ts";
+import { withSyncFileLock } from "./session-store.ts";
 import type {
 	AccountProfile,
 	BridgeLogger,
@@ -46,6 +47,7 @@ const BACKOFF_STEPS_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000];
 const MIN_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 300_000;
 const DEFAULT_HALF_OPEN_PROBE_TTL_MS = 5 * 60_000;
+const MAX_PERSISTED_SESSION_PINS = 500;
 const RESERVE_EPSILON = 1e-9;
 const TOS_REASON_PREFIX = "tos_violation:";
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
@@ -148,6 +150,8 @@ export class AccountRouter {
 	readonly #cooldowns = new Map<string, TrackedCooldownEntry>();
 	readonly #sessionPins = new Map<string, SessionPinRecord>();
 	readonly #softReserveActive = new Set<string>();
+	readonly #clearedAuthCooldowns = new Map<string, number>();
+	readonly #unpinnedSessions = new Map<string, number>();
 
 	constructor(options: AccountRouterOptions) {
 		this.#profileStore = options.profileStore;
@@ -194,12 +198,17 @@ export class AccountRouter {
 			pinGeneration: crypto.randomUUID(),
 			lastUsedAtMs: this.#clock.now(),
 		};
+		this.#unpinnedSessions.delete(sessionId);
 		this.#sessionPins.set(sessionId, record);
 		return { ...record };
 	}
 
 	unpinSession(sessionId: string): boolean {
-		return this.#sessionPins.delete(sessionId);
+		const existed = this.#sessionPins.delete(sessionId);
+		if (existed) {
+			this.#unpinnedSessions.set(sessionId, this.#clock.now());
+		}
+		return existed;
 	}
 
 	getSessionPin(sessionId: string): SessionPinRecord | undefined {
@@ -228,6 +237,7 @@ export class AccountRouter {
 			pinGeneration: crypto.randomUUID(),
 			lastUsedAtMs: this.#clock.now(),
 		};
+		this.#unpinnedSessions.delete(sessionId);
 		this.#sessionPins.set(sessionId, record);
 		return { ...record };
 	}
@@ -501,6 +511,7 @@ export class AccountRouter {
 				updatedAtMs: nowMs,
 				halfOpenProbeInFlight: false,
 			};
+			this.#clearedAuthCooldowns.delete(profileId);
 			this.#cooldowns.set(key, entry);
 			this.#releaseHalfOpenProbe(profileId, modelFamily, modelId);
 			return { ...entry };
@@ -519,6 +530,7 @@ export class AccountRouter {
 				updatedAtMs: nowMs,
 				halfOpenProbeInFlight: false,
 			};
+			this.#clearedAuthCooldowns.delete(profileId);
 			this.#cooldowns.set(key, entry);
 			this.#releaseHalfOpenProbe(profileId, modelFamily, modelId);
 			return { ...entry };
@@ -564,7 +576,11 @@ export class AccountRouter {
 	 * Clear an `auth_required` cooldown explicitly (e.g. after official `agy acp --login`).
 	 */
 	clearAuthCooldown(profileId: string): boolean {
-		return this.#cooldowns.delete(cooldownKey(profileId, "auth"));
+		const existed = this.#cooldowns.delete(cooldownKey(profileId, "auth"));
+		if (existed) {
+			this.#clearedAuthCooldowns.set(profileId, this.#clock.now());
+		}
+		return existed;
 	}
 
 	/**
@@ -702,66 +718,143 @@ export class AccountRouter {
 	// ========================================================================
 
 	saveState(): void {
-		const cooldowns: CooldownEntry[] = [];
-		for (const entry of this.#cooldowns.values()) {
-			const clean: CooldownEntry = {
-				profileId: entry.profileId,
-				scope: entry.scope,
-				state: entry.state,
-				consecutiveErrors: entry.consecutiveErrors,
-				updatedAtMs: entry.updatedAtMs,
-				halfOpenProbeInFlight: false,
-			};
-			if (entry.untilMs !== undefined) clean.untilMs = entry.untilMs;
-			if (entry.reason !== undefined) clean.reason = sanitizeReason(entry.reason);
-			cooldowns.push(clean);
-		}
-
-		const sessionPins: PersistedSessionPin[] = [];
-		for (const pin of this.#sessionPins.values()) {
-			sessionPins.push({
-				sessionId: pin.sessionId,
-				profileHash: pin.profileHash,
-				explicit: pin.explicit,
-				pinGeneration: pin.pinGeneration,
-				lastUsedAtMs: pin.lastUsedAtMs,
-			});
-		}
-
-		const payload: PersistedRouterState = {
-			version: 1,
-			cooldowns,
-			sessionPins,
-		};
-
 		const parentDir = path.dirname(this.#statePath);
 		if (!fs.existsSync(parentDir)) {
 			fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
 		}
 		fs.chmodSync(parentDir, 0o700);
 
-		const tmpPath = path.join(
-			parentDir,
-			`.router-state.json.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-		);
-		const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+		const lockPath = `${this.#statePath}.lock`;
+		withSyncFileLock(lockPath, () => {
+			// Read-merge-write so concurrent OMP processes never wipe each other's cooldowns or session pins.
+			const disk = this.#readStateFileFromDisk();
+			const mergedCooldowns = new Map<string, CooldownEntry>();
 
-		try {
-			fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
-			fs.chmodSync(tmpPath, 0o600);
-			fs.renameSync(tmpPath, this.#statePath);
-		} catch (err) {
-			try {
-				if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-			} catch {
-				// Best-effort cleanup.
+			for (const entry of disk.cooldowns) {
+				if (entry.scope === "auth") {
+					const clearedAt = this.#clearedAuthCooldowns.get(entry.profileId);
+					if (clearedAt !== undefined && entry.updatedAtMs <= clearedAt) {
+						continue;
+					}
+				}
+				mergedCooldowns.set(cooldownKey(entry.profileId, entry.scope), entry);
 			}
-			throw err;
-		}
+
+			for (const [key, local] of this.#cooldowns.entries()) {
+				const cleanLocal: CooldownEntry = {
+					profileId: local.profileId,
+					scope: local.scope,
+					state: local.state,
+					consecutiveErrors: local.consecutiveErrors,
+					updatedAtMs: local.updatedAtMs,
+					halfOpenProbeInFlight: false,
+				};
+				if (local.untilMs !== undefined) cleanLocal.untilMs = local.untilMs;
+				if (local.reason !== undefined) cleanLocal.reason = sanitizeReason(local.reason);
+
+				const existingDisk = mergedCooldowns.get(key);
+				if (!existingDisk) {
+					mergedCooldowns.set(key, cleanLocal);
+					continue;
+				}
+				mergedCooldowns.set(key, mergePersistedCooldown(existingDisk, cleanLocal));
+			}
+
+			const mergedPins = new Map<string, PersistedSessionPin>();
+			for (const pin of disk.sessionPins) {
+				const unpinnedAt = this.#unpinnedSessions.get(pin.sessionId);
+				if (unpinnedAt !== undefined && pin.lastUsedAtMs <= unpinnedAt) {
+					continue;
+				}
+				mergedPins.set(pin.sessionId, pin);
+			}
+
+			for (const pin of this.#sessionPins.values()) {
+				const existingDisk = mergedPins.get(pin.sessionId);
+				if (!existingDisk || pin.lastUsedAtMs >= existingDisk.lastUsedAtMs) {
+					mergedPins.set(pin.sessionId, {
+						sessionId: pin.sessionId,
+						profileHash: pin.profileHash,
+						explicit: pin.explicit,
+						pinGeneration: pin.pinGeneration,
+						lastUsedAtMs: pin.lastUsedAtMs,
+					});
+				}
+			}
+
+			const sessionPins = Array.from(mergedPins.values())
+				.sort((a, b) => b.lastUsedAtMs - a.lastUsedAtMs)
+				.slice(0, MAX_PERSISTED_SESSION_PINS);
+
+			const payload: PersistedRouterState = {
+				version: 1,
+				cooldowns: Array.from(mergedCooldowns.values()),
+				sessionPins,
+			};
+
+			const tmpPath = path.join(
+				parentDir,
+				`.router-state.json.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+			);
+			const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+
+			try {
+				fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+				fs.chmodSync(tmpPath, 0o600);
+				fs.renameSync(tmpPath, this.#statePath);
+			} catch (err) {
+				try {
+					if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+				} catch {
+					// Best-effort cleanup.
+				}
+				throw err;
+			}
+
+			this.#clearedAuthCooldowns.clear();
+			this.#unpinnedSessions.clear();
+		});
 	}
 
 	loadState(): void {
-		if (!fs.existsSync(this.#statePath)) return;
+		const disk = this.#readStateFileFromDisk();
+
+		for (const entry of disk.cooldowns) {
+			const key = cooldownKey(entry.profileId, entry.scope);
+			this.#mergeCooldownLongestWins(key, { ...entry, halfOpenProbeInFlight: false });
+		}
+
+		if (disk.sessionPins.length > 0) {
+			const hashToProfileId = new Map<string, string>();
+			for (const profile of this.#profileStore.listProfiles()) {
+				hashToProfileId.set(hashProfilePin(this.#providerId, profile.id), profile.id);
+			}
+
+			for (const pin of disk.sessionPins) {
+				const profileId = hashToProfileId.get(pin.profileHash);
+				if (!profileId) continue;
+
+				const existing = this.#sessionPins.get(pin.sessionId);
+				if (existing && existing.lastUsedAtMs > pin.lastUsedAtMs) {
+					continue;
+				}
+				this.#unpinnedSessions.delete(pin.sessionId);
+				this.#sessionPins.set(pin.sessionId, {
+					sessionId: pin.sessionId,
+					profileId,
+					profileHash: pin.profileHash,
+					explicit: pin.explicit === true,
+					pinGeneration: pin.pinGeneration,
+					lastUsedAtMs: pin.lastUsedAtMs,
+				});
+			}
+		}
+	}
+
+	#readStateFileFromDisk(): { cooldowns: CooldownEntry[]; sessionPins: PersistedSessionPin[] } {
+		if (!fs.existsSync(this.#statePath)) {
+			return { cooldowns: [], sessionPins: [] };
+		}
 
 		let parsed: unknown;
 		try {
@@ -771,11 +864,15 @@ export class AccountRouter {
 				statePath: this.#statePath,
 				error: err instanceof Error ? err.message : String(err),
 			});
-			return;
+			return { cooldowns: [], sessionPins: [] };
 		}
 
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return { cooldowns: [], sessionPins: [] };
+		}
 		const state = parsed as Partial<PersistedRouterState>;
+		const cooldowns: CooldownEntry[] = [];
+		const sessionPins: PersistedSessionPin[] = [];
 
 		if (Array.isArray(state.cooldowns)) {
 			for (const entry of state.cooldowns) {
@@ -789,46 +886,36 @@ export class AccountRouter {
 					});
 					continue;
 				}
-				const key = cooldownKey(entry.profileId, entry.scope);
-				const incoming: TrackedCooldownEntry = {
+				const clean: CooldownEntry = {
 					profileId: entry.profileId,
 					scope: entry.scope,
 					state: entry.state as CooldownState,
-					untilMs: typeof entry.untilMs === "number" && Number.isFinite(entry.untilMs) ? entry.untilMs : undefined,
 					consecutiveErrors:
 						typeof entry.consecutiveErrors === "number" && Number.isFinite(entry.consecutiveErrors)
 							? entry.consecutiveErrors
 							: 0,
-					reason: typeof entry.reason === "string" ? sanitizeReason(entry.reason) : undefined,
 					updatedAtMs:
 						typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)
 							? entry.updatedAtMs
 							: this.#clock.now(),
 					halfOpenProbeInFlight: false,
 				};
-				this.#mergeCooldownLongestWins(key, incoming);
+				if (typeof entry.untilMs === "number" && Number.isFinite(entry.untilMs)) {
+					clean.untilMs = entry.untilMs;
+				}
+				if (typeof entry.reason === "string") {
+					clean.reason = sanitizeReason(entry.reason);
+				}
+				cooldowns.push(clean);
 			}
 		}
 
 		if (Array.isArray(state.sessionPins)) {
-			const hashToProfileId = new Map<string, string>();
-			for (const profile of this.#profileStore.listProfiles()) {
-				hashToProfileId.set(hashProfilePin(this.#providerId, profile.id), profile.id);
-			}
-
 			for (const pin of state.sessionPins) {
 				if (!pin || typeof pin !== "object") continue;
 				if (typeof pin.sessionId !== "string" || typeof pin.profileHash !== "string") continue;
-				const profileId = hashToProfileId.get(pin.profileHash);
-				if (!profileId) continue;
-
-				const existing = this.#sessionPins.get(pin.sessionId);
-				if (existing && existing.lastUsedAtMs > (pin.lastUsedAtMs ?? 0)) {
-					continue;
-				}
-				this.#sessionPins.set(pin.sessionId, {
+				sessionPins.push({
 					sessionId: pin.sessionId,
-					profileId,
 					profileHash: pin.profileHash,
 					explicit: pin.explicit === true,
 					pinGeneration: typeof pin.pinGeneration === "string" ? pin.pinGeneration : crypto.randomUUID(),
@@ -836,6 +923,8 @@ export class AccountRouter {
 				});
 			}
 		}
+
+		return { cooldowns, sessionPins };
 	}
 
 	// ========================================================================
@@ -1145,6 +1234,7 @@ export class AccountRouter {
 			if (params.preserveExplicitPin && existing?.explicit && existing.profileId === params.profile.id) {
 				existing.lastUsedAtMs = nowMs;
 			} else if (!params.preserveExplicitPin) {
+				this.#unpinnedSessions.delete(params.request.sessionId);
 				this.#sessionPins.set(params.request.sessionId, {
 					sessionId: params.request.sessionId,
 					profileId: params.profile.id,
@@ -1466,6 +1556,45 @@ function reserveKey(profileId: string, family: ModelFamily): string {
 
 function isTosEntry(entry: CooldownEntry): boolean {
 	return entry.reason?.startsWith(TOS_REASON_PREFIX) === true;
+}
+
+function mergePersistedCooldown(disk: CooldownEntry, local: CooldownEntry): CooldownEntry {
+	if (disk.state === "auth_required" || local.state === "auth_required") {
+		const preferDiskTos = isTosEntry(disk) && !isTosEntry(local);
+		const reason = preferDiskTos ? disk.reason : (local.reason ?? disk.reason);
+		const merged: CooldownEntry = {
+			profileId: local.profileId,
+			scope: local.scope,
+			state: "auth_required",
+			consecutiveErrors: Math.max(disk.consecutiveErrors, local.consecutiveErrors),
+			updatedAtMs: Math.max(disk.updatedAtMs, local.updatedAtMs),
+			halfOpenProbeInFlight: false,
+		};
+		if (reason !== undefined) merged.reason = reason;
+		return merged;
+	}
+
+	if (local.state === "healthy" && local.updatedAtMs > disk.updatedAtMs) {
+		return { ...local, halfOpenProbeInFlight: false };
+	}
+	if (disk.state === "healthy" && disk.updatedAtMs > local.updatedAtMs) {
+		return { ...disk, halfOpenProbeInFlight: false };
+	}
+
+	const maxUntil = maxDefined(disk.untilMs, local.untilMs);
+	const useCooldownTimed = disk.state === "cooldown_timed" || local.state === "cooldown_timed";
+	const reason = (local.untilMs ?? 0) >= (disk.untilMs ?? 0) ? (local.reason ?? disk.reason) : disk.reason;
+	const merged: CooldownEntry = {
+		profileId: local.profileId,
+		scope: local.scope,
+		state: useCooldownTimed ? "cooldown_timed" : local.state,
+		consecutiveErrors: Math.max(disk.consecutiveErrors, local.consecutiveErrors),
+		updatedAtMs: Math.max(disk.updatedAtMs, local.updatedAtMs),
+		halfOpenProbeInFlight: false,
+	};
+	if (maxUntil !== undefined) merged.untilMs = maxUntil;
+	if (reason !== undefined) merged.reason = reason;
+	return merged;
 }
 
 function sanitizeReason(text: string): string {
