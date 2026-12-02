@@ -842,6 +842,14 @@ export class AgyModelCatalog {
 			candidate = candidate.slice(slashIdx + 1);
 		}
 
+		// Strip side-by-side test-mode suffix (e.g. `gemini-4-neon-teste` -> `gemini-4-neon`).
+		if (candidate.endsWith("-teste")) {
+			const stripped = candidate.slice(0, -"-teste".length);
+			if (this.#slugMap.has(stripped) || this.#reverseSlugMap.has(stripped)) {
+				candidate = stripped;
+			}
+		}
+
 		// Map full effort slug (e.g. `gemini-4-neon-xhigh`) back to base ID + effort.
 		const reverse = this.#reverseSlugMap.get(candidate);
 		if (reverse) {

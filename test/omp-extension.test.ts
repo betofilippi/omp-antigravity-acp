@@ -1544,4 +1544,40 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 		expect(badgeDuringStream).toBe("[work · overflow]");
 		expect(uiMock.notifications.some(n => n.type === "warning" && n.message.includes('overflow profile "work"'))).toBe(true);
 	});
+
+	test("tags model IDs (-teste), display names (🧪 ... [teste]), and status badge in side-by-side test mode while resolving canonical agy slugs", async () => {
+		const rootDir = makeTempDir("omp-agy-test-tag-");
+		const { runner } = createFakeRunner();
+		const fakeEngine = createFakeEngine();
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			testModelTag: true,
+			env: { HOME: rootDir },
+		});
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID);
+		expect(provider).toBeDefined();
+		expect(provider?.rules?.["pricing-status"]).toBe("included");
+
+		const neon = provider?.models?.find(m => m.id === "gemini-4-neon-teste");
+		expect(neon).toBeDefined();
+		expect(neon?.name).toBe("🧪 Gemini 4 Neon [teste]");
+
+		const dynamic = await provider?.fetchDynamicModels?.("agy-managed");
+		expect(dynamic?.every(m => m.id.endsWith("-teste") && m.name.startsWith("🧪 "))).toBe(true);
+
+		// ModelCatalog resolves `-teste` back to canonical upstream agy slug
+		const resolved = instance.modelCatalog.resolveForTurn("gemini-4-neon-teste", "xhigh");
+		expect(resolved.baseId).toBe("gemini-4-neon");
+		expect(resolved.modelSlug).toBe("gemini-4-neon-xhigh");
+
+		expect(formatStatusBadge({ profileId: "default", testModelTag: true })).toBe("[🧪 default]");
+	});
 });

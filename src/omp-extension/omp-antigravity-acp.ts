@@ -278,6 +278,11 @@ export interface AntigravityExtensionOptions {
 	nxtBillingPolicyPath?: string;
 	nxtSubagentPolicyPath?: string;
 	disableAutoNxtPolicy?: boolean;
+	/**
+	 * When true, tags registered model IDs (`-teste`), display names (`🧪 ... [teste]`),
+	 * and status badge (`🧪`) so side-by-side test models are unmistakable in Alt+M.
+	 */
+	testModelTag?: boolean;
 	/** Optional pre-built core instances for headless integration tests. */
 	profileStore?: ProfileStore;
 	usageService?: AgyUsageService;
@@ -293,6 +298,7 @@ export interface StatusBadgeInput {
 	quotaSnapshot?: QuotaSnapshot;
 	overflow?: boolean;
 	billingClass?: BillingClass;
+	testModelTag?: boolean;
 }
 
 export interface AntigravityExtensionInstance {
@@ -336,8 +342,9 @@ export interface AntigravityExtensionInstance {
  */
 export function formatStatusBadge(input: StatusBadgeInput): string {
 	const safeProfile = sanitizeSingleLine(input.profileId || "default", 24);
+	const prefix = input.testModelTag ? "🧪 " : "";
 	if (input.overflow) {
-		return sanitizeSingleLine(`[${safeProfile} · overflow]`, 64);
+		return sanitizeSingleLine(`[${prefix}${safeProfile} · overflow]`, 64);
 	}
 
 	const parts: string[] = [];
@@ -359,12 +366,12 @@ export function formatStatusBadge(input: StatusBadgeInput): string {
 	}
 
 	if (parts.length > 0) {
-		return sanitizeSingleLine(`[${safeProfile} · ${parts.join(" ")}]`, 64);
+		return sanitizeSingleLine(`[${prefix}${safeProfile} · ${parts.join(" ")}]`, 64);
 	}
 	if (input.billingClass === "metered") {
-		return sanitizeSingleLine(`[${safeProfile} · metered]`, 64);
+		return sanitizeSingleLine(`[${prefix}${safeProfile} · metered]`, 64);
 	}
-	return sanitizeSingleLine(`[${safeProfile}]`, 64);
+	return sanitizeSingleLine(`[${prefix}${safeProfile}]`, 64);
 }
 
 function lowestRemainingFraction(values: readonly (number | undefined)[]): number | undefined {
@@ -633,9 +640,15 @@ function resolveDefaultRootDir(env: Record<string, string | undefined>): string 
 	return path.join(os.homedir(), ".omp", "agent", "antigravity-acp");
 }
 
-function stampModelApi(models: readonly ProviderModelConfig[], apiId: string): ProviderModelConfig[] {
+function stampModelApi(
+	models: readonly ProviderModelConfig[],
+	apiId: string,
+	testModelTag = false,
+): ProviderModelConfig[] {
 	return models.map(model => ({
 		...model,
+		id: testModelTag && !model.id.endsWith("-teste") ? `${model.id}-teste` : model.id,
+		name: testModelTag && !model.name.startsWith("🧪 ") ? `🧪 ${model.name} [teste]` : model.name,
 		api: apiId,
 		input: [...model.input],
 		cost: { ...model.cost },
@@ -670,6 +683,7 @@ export function createAntigravityExtension(
 	const binaryPath = options.binaryPath?.trim() || env.OMP_ANTIGRAVITY_BINARY?.trim() || "agy";
 	const rootDir = options.rootDir ? path.resolve(options.rootDir) : resolveDefaultRootDir(env);
 	const defaultApprovalMode = options.approvalMode ?? parseApprovalMode(env.OMP_ANTIGRAVITY_APPROVAL_MODE);
+	const testModelTag = options.testModelTag ?? env.OMP_ANTIGRAVITY_TEST_TAG === "1";
 	const runner = options.runner ?? createBunAgyCommandRunner();
 	const clientInfo = options.clientInfo ?? BRIDGE_CLIENT_INFO;
 
@@ -848,6 +862,7 @@ export function createAntigravityExtension(
 			quotaSnapshot,
 			overflow,
 			billingClass: override?.billingClass ?? profile?.billingClass,
+			testModelTag: override?.testModelTag ?? testModelTag,
 		});
 		targetCtx.ui.setStatus(STATUS_BAR_KEY, badge);
 	};
@@ -960,7 +975,7 @@ export function createAntigravityExtension(
 	};
 
 	const register = (pi: OmpExtensionApi): void => {
-		const staticModels = stampModelApi(modelCatalog.getModels(), apiId);
+		const staticModels = stampModelApi(modelCatalog.getModels(), apiId, testModelTag);
 
 		pi.registerProvider(providerId, {
 			api: apiId,
@@ -975,7 +990,7 @@ export function createAntigravityExtension(
 					binaryPath,
 					env: probeEnv,
 				});
-				return stampModelApi(discovered, apiId);
+				return stampModelApi(discovered, apiId, testModelTag);
 			},
 			streamSimple: (model, context, streamOptions) => {
 				const sessionId = streamOptions?.sessionId;
@@ -1129,6 +1144,9 @@ export function createAntigravityExtension(
  * Default OMP extension factory entrypoint.
  */
 export default function antigravityAcpExtension(pi: OmpExtensionApi): void {
-	const instance = createAntigravityExtension();
+	const providerId = process.env.OMP_ANTIGRAVITY_PROVIDER_ID?.trim() || DEFAULT_PROVIDER_ID;
+	const testModelTag =
+		process.env.OMP_ANTIGRAVITY_TEST_TAG !== "0" && providerId !== "antigravity";
+	const instance = createAntigravityExtension({ testModelTag });
 	instance.register(pi);
 }
