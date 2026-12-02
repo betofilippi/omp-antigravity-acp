@@ -1,0 +1,336 @@
+import { describe, expect, test } from "bun:test";
+import {
+	AGY_DISABLE_AUTO_UPDATE_ENV_KEY,
+	AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
+} from "../src/core/compliance.ts";
+import {
+	AgyModelCatalog,
+	STATIC_FALLBACK_MODELS,
+	parseAgyModelsOutput,
+} from "../src/core/models.ts";
+import type { AcpSessionInfo, AgyCommandRunner } from "../src/core/types.ts";
+
+const LIVE_AGY_MODELS_TSV = [
+	"gemini-4-neon-high\tGemini 4 Neon (High)",
+	"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+	"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+	"gemini-4-neon-low\tGemini 4 Neon (Low)",
+	"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+	"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+	"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+	"gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+	"gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+	"gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+	"gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+	"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+	"gemini-pro-orchestrator\tOrchestrator (Carbon)",
+	"gemini-pro-orchestrator-argon\tOrchestrator (Argon)",
+	"claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+	"claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+	"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+	"claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+	"claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+	"claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+].join("\n");
+
+describe("STATIC_FALLBACK_MODELS", () => {
+	test("matches live agy 1.5.22 catalog with exact effort ladders, windows, and zero subscription cost", () => {
+		const byId = new Map(STATIC_FALLBACK_MODELS.map(m => [m.id, m]));
+		expect(byId.size).toBe(8);
+
+		const neon = byId.get("gemini-4-neon");
+		expect(neon?.thinking).toEqual({
+			mode: "effort",
+			efforts: ["low", "medium", "high", "xhigh"],
+			defaultLevel: "high",
+			requiresEffort: true,
+		});
+		expect(neon?.contextWindow).toBe(1_048_576);
+		expect(neon?.maxTokens).toBe(65_536);
+
+		const carbon = byId.get("gemini-4-carbon");
+		expect(carbon?.thinking).toEqual({
+			mode: "effort",
+			efforts: ["low", "medium", "high"],
+			defaultLevel: "medium",
+			requiresEffort: true,
+		});
+
+		const hydrogen = byId.get("gemini-4-hydrogen");
+		expect(hydrogen?.thinking).toEqual({
+			mode: "effort",
+			efforts: ["low", "medium", "high", "xhigh"],
+			defaultLevel: "medium",
+			requiresEffort: true,
+		});
+
+		for (const orchId of [
+			"gemini-pro-orchestrator-neon",
+			"gemini-pro-orchestrator",
+			"gemini-pro-orchestrator-argon",
+		]) {
+			const orch = byId.get(orchId);
+			expect(orch?.reasoning).toBe(false);
+			expect(orch?.thinking).toBeUndefined();
+			expect(orch?.contextWindow).toBe(1_048_576);
+			expect(orch?.maxTokens).toBe(65_536);
+		}
+
+		const opus = byId.get("claude-opus-5-5");
+		expect(opus?.thinking).toEqual({
+			mode: "effort",
+			efforts: ["low", "medium", "high"],
+			defaultLevel: "high",
+			requiresEffort: true,
+		});
+		expect(opus?.contextWindow).toBe(1_000_000);
+		expect(opus?.maxTokens).toBe(64_000);
+
+		const sonnet = byId.get("claude-sonnet-5-5");
+		expect(sonnet?.thinking).toEqual({
+			mode: "effort",
+			efforts: ["low", "medium", "high"],
+			defaultLevel: "medium",
+			requiresEffort: true,
+		});
+
+		for (const model of STATIC_FALLBACK_MODELS) {
+			expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+			expect(model.input).toEqual(["text", "image"]);
+		}
+	});
+});
+
+describe("parseAgyModelsOutput", () => {
+	test("parses TSV output into grouped base models with ordered effort ladders and exact slugMap", () => {
+		const { models, slugMap } = parseAgyModelsOutput(LIVE_AGY_MODELS_TSV);
+		expect(models.map(m => m.id)).toEqual([
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-4-hydrogen",
+			"gemini-pro-orchestrator-neon",
+			"gemini-pro-orchestrator",
+			"gemini-pro-orchestrator-argon",
+			"claude-opus-5-5",
+			"claude-sonnet-5-5",
+		]);
+
+		const neon = models.find(m => m.id === "gemini-4-neon");
+		expect(neon?.thinking?.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+		expect(neon?.thinking?.defaultLevel).toBe("high");
+		expect(slugMap.get("gemini-4-neon")?.get("xhigh")).toBe("gemini-4-neon-xhigh");
+		expect(slugMap.get("gemini-4-neon")?.get("default")).toBe("gemini-4-neon-high");
+
+		const hydrogen = models.find(m => m.id === "gemini-4-hydrogen");
+		expect(hydrogen?.thinking?.defaultLevel).toBe("medium");
+		expect(slugMap.get("gemini-4-hydrogen")?.get("default")).toBe("gemini-4-hydrogen-medium");
+
+		const orch = models.find(m => m.id === "gemini-pro-orchestrator-neon");
+		expect(orch?.reasoning).toBe(false);
+		expect(orch?.thinking).toBeUndefined();
+		expect(slugMap.get("gemini-pro-orchestrator-neon")?.get("default")).toBe("gemini-pro-orchestrator-neon");
+	});
+
+	test("handles ANSI spinner noise, space-padded columns, and auto-discovers future models", () => {
+		const noisyOutput = [
+			"\r⠋ Fetching available models...\r\x1b[32mgemini-5-nova-max              Gemini 5 Nova (Max)\x1b[0m",
+			"gemini-5-nova-low              Gemini 5 Nova (Low)",
+			"gemini-5-nova-high             Gemini 5 Nova (High)",
+			"claude-opus-6                  Claude Opus 6",
+			"claude-opus-6-high             Claude Opus 6 (High)",
+			"claude-opus-6-xhigh            Claude Opus 6 (XHigh)",
+		].join("\n");
+
+		const { models, slugMap } = parseAgyModelsOutput(noisyOutput);
+		expect(models.map(m => m.id)).toEqual(["gemini-5-nova", "claude-opus-6"]);
+
+		const nova = models[0];
+		expect(nova?.name).toBe("Gemini 5 Nova");
+		expect(nova?.thinking?.efforts).toEqual(["low", "high", "max"]);
+		expect(nova?.thinking?.requiresEffort).toBe(true);
+		expect(nova?.contextWindow).toBe(1_048_576);
+		expect(slugMap.get("gemini-5-nova")?.get("max")).toBe("gemini-5-nova-max");
+
+		const opus6 = models[1];
+		expect(opus6?.thinking?.efforts).toEqual(["high", "xhigh"]);
+		expect(opus6?.thinking?.requiresEffort).toBe(false);
+		expect(opus6?.contextWindow).toBe(1_000_000);
+		expect(opus6?.maxTokens).toBe(64_000);
+		expect(slugMap.get("claude-opus-6")?.get("default")).toBe("claude-opus-6");
+	});
+});
+
+describe("AgyModelCatalog", () => {
+	test("discovers via injectable runner with AGY_CLI_DISABLE_AUTO_UPDATE=true and falls back on errors", async () => {
+		let calls = 0;
+		let capturedEnv: Record<string, string | undefined> = {};
+		let nowMs = 10_000;
+
+		const runner: AgyCommandRunner = {
+			async exec(_binary, args, options) {
+				calls += 1;
+				capturedEnv = options.env;
+				expect(args).toEqual(["models"]);
+				if (calls === 1) {
+					return {
+						exitCode: 0,
+						stdout: "gemini-5-future-low\tGemini 5 Future (Low)\ngemini-5-future-xhigh\tGemini 5 Future (XHigh)\n",
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "network error" };
+			},
+		};
+
+		const catalog = new AgyModelCatalog({
+			runner,
+			clock: { now: () => nowMs },
+			cacheTtlMs: 60_000,
+		});
+
+		// Pre-seeded with static fallback before discover().
+		expect(catalog.getModels().length).toBe(8);
+
+		const discovered = await catalog.discover();
+		expect(calls).toBe(1);
+		expect(capturedEnv[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe(AGY_DISABLE_AUTO_UPDATE_ENV_VALUE);
+		expect(discovered.map(m => m.id)).toEqual(["gemini-5-future"]);
+
+		// Cached within TTL.
+		nowMs += 10_000;
+		await catalog.discover();
+		expect(calls).toBe(1);
+
+		// Failing forced refresh retains last good catalog without throwing.
+		const afterFail = await catalog.discover({ force: true });
+		expect(calls).toBe(2);
+		expect(afterFail.map(m => m.id)).toEqual(["gemini-5-future"]);
+	});
+
+	test("resolves efforts, clamps requiresEffort when reasoning disabled, and handles prefixes/slugs", () => {
+		const catalog = new AgyModelCatalog();
+
+		// Default effort on gemini-4-neon is high.
+		const neonDefault = catalog.resolveForTurn("gemini-4-neon");
+		expect(neonDefault.modelSlug).toBe("gemini-4-neon-high");
+		expect(neonDefault.effort).toBe("high");
+		expect(neonDefault.family).toBe("gemini");
+
+		// Clamps unsupported xhigh/max on 3-level claude-opus-5-5 to high.
+		const opusClamped = catalog.resolveForTurn("antigravity-native/claude-opus-5-5:xhigh");
+		expect(opusClamped.baseId).toBe("claude-opus-5-5");
+		expect(opusClamped.effort).toBe("high");
+		expect(opusClamped.modelSlug).toBe("claude-opus-5-5-high");
+		expect(opusClamped.family).toBe("3p");
+
+		// Clamps minimal to low on models starting at low.
+		const carbonMinimal = catalog.resolveForTurn("gemini-4-carbon", "minimal");
+		expect(carbonMinimal.effort).toBe("low");
+		expect(carbonMinimal.modelSlug).toBe("gemini-4-carbon-low");
+
+		// Honors requiresEffort: true when disableReasoning / forceReasoningOff is set (clamps to lowest effort).
+		const neonDisabled = catalog.resolveForTurn("gemini-4-neon", "xhigh", { disableReasoning: true });
+		expect(neonDisabled.effort).toBe("low");
+		expect(neonDisabled.modelSlug).toBe("gemini-4-neon-low");
+
+		const opusForceOff = catalog.resolveForTurn("claude-opus-5-5", "high", { forceReasoningOff: true });
+		expect(opusForceOff.effort).toBe("low");
+		expect(opusForceOff.modelSlug).toBe("claude-opus-5-5-low");
+
+		// Non-reasoning orchestrator emits no effort.
+		const orch = catalog.resolveForTurn("gemini-pro-orchestrator-neon", "high");
+		expect(orch.effort).toBeUndefined();
+		expect(orch.modelSlug).toBe("gemini-pro-orchestrator-neon");
+
+		// Raw effort slug maps back cleanly.
+		const rawSlug = catalog.resolveForTurn("gemini-4-hydrogen-xhigh");
+		expect(rawSlug.baseId).toBe("gemini-4-hydrogen");
+		expect(rawSlug.effort).toBe("xhigh");
+		expect(rawSlug.modelSlug).toBe("gemini-4-hydrogen-xhigh");
+	});
+
+	test("maps ACP session.configOptions and session.modes to exact model, thought_level, and mode updates", () => {
+		const catalog = new AgyModelCatalog();
+		const neonXHigh = catalog.resolveForTurn("gemini-4-neon", "xhigh");
+
+		const agySession: AcpSessionInfo = {
+			sessionId: "sess-1",
+			configOptions: [
+				{
+					id: "model",
+					category: "model",
+					currentValue: "gemini-4-carbon-medium",
+					options: [
+						{ value: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+						{ value: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+						{ value: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+						{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+					],
+				},
+				{
+					id: "thought_level",
+					category: "thought_level",
+					currentValue: "Medium",
+					options: [
+						{ value: "Low" },
+						{ value: "Medium" },
+						{ value: "High" },
+						{ value: "Extra" },
+					],
+				},
+			],
+			modes: {
+				currentModeId: "default",
+				availableModes: [{ id: "default" }, { id: "auto_edit" }, { id: "yolo" }],
+			},
+		};
+
+		const resolved = catalog.resolveAcpConfigValues(agySession, neonXHigh, "auto_edit");
+		expect(resolved.model).toBe("gemini-4-neon-xhigh");
+		expect(resolved.thoughtLevel).toBe("Extra");
+		expect(resolved.mode).toBe("auto_edit");
+		expect(resolved.configUpdates).toEqual([
+			{ configId: "model", value: "gemini-4-neon-xhigh" },
+			{ configId: "thought_level", value: "Extra" },
+		]);
+		expect(resolved.modeUpdate).toBe("auto_edit");
+
+		// Base-ID session schema + mode as configOption + non-reasoning model omits thought_level.
+		const baseIdSession: AcpSessionInfo = {
+			sessionId: "sess-2",
+			configOptions: [
+				{
+					id: "model",
+					options: [
+						{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+						{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+					],
+				},
+				{
+					id: "thought_level",
+					options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }],
+				},
+				{
+					id: "mode",
+					options: [{ value: "default" }, { value: "yolo" }],
+				},
+			],
+		};
+
+		const baseResolved = catalog.resolveAcpConfigValues(baseIdSession, neonXHigh, "yolo");
+		expect(baseResolved.configUpdates).toEqual([
+			{ configId: "model", value: "gemini-4-neon" },
+			{ configId: "thought_level", value: "xhigh" },
+			{ configId: "mode", value: "yolo" },
+		]);
+
+		const orchSpec = catalog.resolveForTurn("gemini-pro-orchestrator-neon");
+		const orchResolved = catalog.resolveAcpConfigValues(agySession, orchSpec, "plan");
+		expect(orchResolved.configUpdates).toEqual([
+			{ configId: "model", value: "gemini-pro-orchestrator-neon" },
+		]);
+		expect(orchResolved.thoughtLevel).toBeUndefined();
+		// "plan" is not in agySession.modes.availableModes so modeUpdate is omitted cleanly.
+		expect(orchResolved.modeUpdate).toBeUndefined();
+	});
+});

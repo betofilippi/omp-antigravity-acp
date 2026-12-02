@@ -1,0 +1,793 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { AccountRouter } from "../src/core/account-router.ts";
+import { classifyAgyError, hashProfilePin } from "../src/core/compliance.ts";
+import { ProfileStore } from "../src/core/profiles.ts";
+import type {
+	AccountProfile,
+	AgyCommandRunner,
+	Clock,
+	QuotaSnapshot,
+	RouteDecision,
+	RouterPolicyAdapter,
+	RoutingRule,
+	SubprocessResult,
+} from "../src/core/types.ts";
+import { AgyUsageService } from "../src/core/usage.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agy-router-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function makeFakeClock(initialMs = 1_765_000_000_000): { clock: Clock; advance(ms: number): void; set(ms: number): void } {
+	let nowMs = initialMs;
+	return {
+		clock: { now: () => nowMs },
+		advance(ms: number) {
+			nowMs += ms;
+		},
+		set(ms: number) {
+			nowMs = ms;
+		},
+	};
+}
+
+function makeUsagePayload(buckets: {
+	gemini5h?: number;
+	geminiWeekly?: number;
+	tp5h?: number;
+	tpWeekly?: number;
+	gemini5hReset?: string;
+}): string {
+	return JSON.stringify({
+		status: "SUCCESS",
+		command: {
+			name: "usage",
+			data: {
+				groups: [
+					{
+						name: "Gemini Models",
+						buckets: [
+							{
+								id: "gemini-5h",
+								name: "5h",
+								window: "5h",
+								remaining_fraction: buckets.gemini5h ?? 0.8,
+								reset_time: buckets.gemini5hReset ?? "2026-12-02T22:00:00Z",
+							},
+							{
+								id: "gemini-weekly",
+								name: "Weekly",
+								window: "weekly",
+								remaining_fraction: buckets.geminiWeekly ?? 0.85,
+								reset_time: "2026-12-08T00:00:00Z",
+							},
+						],
+					},
+					{
+						name: "Claude and GPT models",
+						buckets: [
+							{
+								id: "3p-5h",
+								name: "5h",
+								window: "5h",
+								remaining_fraction: buckets.tp5h ?? 0.9,
+								reset_time: "1970-01-01T00:00:00Z",
+							},
+							{
+								id: "3p-weekly",
+								name: "Weekly",
+								window: "weekly",
+								remaining_fraction: buckets.tpWeekly ?? 0.95,
+								reset_time: "2026-12-07T00:00:00Z",
+							},
+						],
+					},
+				],
+			},
+		},
+	});
+}
+
+function setupProfiles(rootDir: string, clock: Clock, rules: RoutingRule[] = []): ProfileStore {
+	const store = new ProfileStore({ rootDir, platform: "linux", clock });
+	const config = store.load();
+	const extraProfiles: AccountProfile[] = [
+		{
+			id: "work",
+			label: "Work",
+			kind: "agy-acp",
+			authMethod: "oauth-business",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 1,
+			reservePct: 15,
+			reclaimAbovePct: 25,
+			maxInFlight: 4,
+			enabled: true,
+		},
+		{
+			id: "personal",
+			label: "Personal",
+			kind: "agy-acp",
+			authMethod: "oauth-personal",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 2,
+			reservePct: 15,
+			reclaimAbovePct: 25,
+			maxInFlight: 4,
+			enabled: true,
+		},
+		{
+			id: "gemini-payg",
+			label: "Gemini API Pay-as-you-go",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			storage: "isolated",
+			apiKeyEnvVar: "GEMINI_API_KEY",
+			priority: 3,
+			monthlyBudgetUsd: 50,
+			enabled: true,
+		},
+	];
+	config.profiles.push(...extraProfiles);
+	config.rules = rules;
+	store.save(config);
+	return store;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir && fs.existsSync(dir)) {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+describe("AccountRouter", () => {
+	test("sacred explicit pin always wins and fails closed with reset ETA rather than jumping", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "rule-work",
+				match: { projectRoot: "/work/app" },
+				profileId: "work",
+				overflow: ["personal"],
+			},
+		]);
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// Explicitly pin session to "work"
+		const pin = router.pinSession("sess-1", "work");
+		expect(pin.explicit).toBe(true);
+		expect(pin.profileHash).toBe(hashProfilePin("antigravity-native", "work"));
+
+		const okOutcome = await router.selectProfile({
+			sessionId: "sess-1",
+			cwd: "/other/dir",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(okOutcome.ok).toBe(true);
+		if (okOutcome.ok) {
+			expect(okOutcome.profile.id).toBe("work");
+			expect(okOutcome.reason).toBe("explicit_pin");
+		}
+
+		// Put "work" into cooldown -> explicit pin MUST fail closed, NEVER jump to "personal"!
+		const resetAt = fakeClock.clock.now() + 180_000;
+		router.recordError(
+			"work",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Quota reached",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: resetAt,
+			},
+			"gemini",
+		);
+
+		const failOutcome = await router.selectProfile({
+			sessionId: "sess-1",
+			cwd: "/work/app",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(failOutcome.ok).toBe(false);
+		if (!failOutcome.ok) {
+			expect(failOutcome.code).toBe("pinned_profile_unavailable");
+			expect(failOutcome.profileId).toBe("work");
+			expect(failOutcome.earliestResetAtMs).toBe(resetAt);
+		}
+
+		// After unpin, overflow cleanly selects "personal"
+		expect(router.unpinSession("sess-1")).toBe(true);
+		const afterUnpin = await router.selectProfile({
+			sessionId: "sess-1",
+			cwd: "/work/app",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(afterUnpin.ok).toBe(true);
+		if (afterUnpin.ok) {
+			expect(afterUnpin.profile.id).toBe("personal");
+			expect(afterUnpin.reason).toBe("overflow");
+			expect(afterUnpin.overflowFrom).toBe("work");
+			expect(afterUnpin.notifyUser).toBe(true);
+		}
+	});
+
+	test("sticky sessions stay on bound profile and transition only on hard block or soft reservePct + overflow", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "work-rule",
+				match: { projectRoot: "/work/repo" },
+				profileId: "work",
+				overflow: ["personal"],
+				notifyOnOverflow: true,
+			},
+		]);
+
+		let workGemini5h = 0.7;
+		const runner: AgyCommandRunner = {
+			async exec(_bin, _args, options): Promise<SubprocessResult> {
+				const isWork = options.env.HOME?.endsWith("/work");
+				return {
+					exitCode: 0,
+					stdout: makeUsagePayload({ gemini5h: isWork ? workGemini5h : 0.9 }),
+					stderr: "",
+				};
+			},
+		};
+		const usageService = new AgyUsageService({
+			binaryPath: "/usr/bin/agy",
+			profileStore: store,
+			runner,
+			clock: fakeClock.clock,
+		});
+		const router = new AccountRouter({ profileStore: store, usageService, clock: fakeClock.clock });
+
+		// Initial turn binds sticky session to "work"
+		const first = await router.selectProfile({
+			sessionId: "sess-sticky",
+			cwd: "/work/repo",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(first.ok).toBe(true);
+		if (!first.ok) return;
+		expect(first.profile.id).toBe("work");
+		expect(first.reason).toBe("rule_match");
+
+		// Next turn stays sticky even from a different cwd
+		const second = await router.selectProfile({
+			sessionId: "sess-sticky",
+			cwd: "/unrelated",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(second.ok).toBe(true);
+		if (second.ok) {
+			expect(second.profile.id).toBe("work");
+			expect(second.reason).toBe("sticky_session");
+		}
+
+		// Drop "work" quota to 10% (below reservePct 15%) -> sticky transitions to explicit overflow "personal"
+		workGemini5h = 0.1;
+		await usageService.fetchProfileQuota(store.getProfile("work")!, { force: true });
+		await usageService.fetchProfileQuota(store.getProfile("personal")!, { force: true });
+
+		const overflowed = await router.selectProfile({
+			sessionId: "sess-sticky",
+			cwd: "/work/repo",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(overflowed.ok).toBe(true);
+		if (overflowed.ok) {
+			expect(overflowed.profile.id).toBe("personal");
+			expect(overflowed.reason).toBe("overflow");
+			expect(overflowed.overflowFrom).toBe("work");
+			expect(overflowed.overflowReason).toBe("reserve_pct_reached");
+			expect(overflowed.notifyUser).toBe(true);
+		}
+
+		// restoreStickyBinding resolves by SHA-256 profileHash on a fresh router instance
+		const router2 = new AccountRouter({ profileStore: store, clock: fakeClock.clock });
+		const restored = router2.restoreStickyBinding("sess-resumed", first.profileHash);
+		expect(restored?.profileId).toBe("work");
+		expect(restored?.explicit).toBe(false);
+	});
+
+	test("deterministic rule evaluation follows projectRoot -> workspaceGlob -> agentRole+taskDepth -> modelFamily -> default", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			// Intentionally declared in reverse specificity order to verify deterministic precedence
+			{
+				id: "r-family",
+				match: { modelFamily: "3p" },
+				profileId: "personal",
+			},
+			{
+				id: "r-subagent",
+				match: { agentRole: "worker", taskDepth: "subagent" },
+				profileId: "personal",
+			},
+			{
+				id: "r-glob",
+				match: { workspaceGlob: "/work/client-*/**" },
+				profileId: "work",
+			},
+			{
+				id: "r-root",
+				match: { projectRoot: "/work/client-a" },
+				profileId: "default",
+			},
+		]);
+
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock });
+
+		// 1. projectRoot beats workspaceGlob, agentRole+taskDepth, and modelFamily
+		const rootMatch = router.inspectEffectiveRule({
+			cwd: "/work/client-a/packages/web",
+			agentRole: "worker",
+			taskDepth: 1,
+			modelId: "claude-opus-5-5",
+			modelFamily: "3p",
+		});
+		expect(rootMatch.matchedRule?.id).toBe("r-root");
+		expect(rootMatch.primaryProfileId).toBe("default");
+
+		// 2. workspaceGlob beats agentRole+taskDepth and modelFamily
+		const globMatch = router.inspectEffectiveRule({
+			cwd: "/work/client-b/src",
+			agentRole: "worker",
+			taskDepth: 1,
+			modelId: "claude-opus-5-5",
+			modelFamily: "3p",
+		});
+		expect(globMatch.matchedRule?.id).toBe("r-glob");
+		expect(globMatch.primaryProfileId).toBe("work");
+
+		// 3. agentRole+taskDepth beats modelFamily
+		const subagentMatch = router.inspectEffectiveRule({
+			cwd: "/other/dir",
+			agentRole: "worker",
+			taskDepth: 2,
+			modelId: "claude-opus-5-5",
+			modelFamily: "3p",
+		});
+		expect(subagentMatch.matchedRule?.id).toBe("r-subagent");
+		expect(subagentMatch.primaryProfileId).toBe("personal");
+
+		// 4. modelFamily beats default
+		const familyMatch = router.inspectEffectiveRule({
+			cwd: "/other/dir",
+			agentRole: "coordinator",
+			taskDepth: 0,
+			modelId: "claude-opus-5-5",
+			modelFamily: "3p",
+		});
+		expect(familyMatch.matchedRule?.id).toBe("r-family");
+		expect(familyMatch.primaryProfileId).toBe("personal");
+
+		// 5. Fallback to defaultProfileId when no rule matches
+		const defaultMatch = router.inspectEffectiveRule({
+			cwd: "/other/dir",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(defaultMatch.matchedRule).toBeUndefined();
+		expect(defaultMatch.primaryProfileId).toBe("default");
+		expect(defaultMatch.source).toBe("default");
+
+		// bindWorkspace creates/updates a projectRoot rule persisted in ProfileStore
+		const boundRule = router.bindWorkspace("/projects/alpha", "work", { overflow: ["personal"] });
+		expect(boundRule.profileId).toBe("work");
+		const afterBind = router.inspectEffectiveRule({
+			cwd: "/projects/alpha/sub",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(afterBind.primaryProfileId).toBe("work");
+		expect(afterBind.overflowProfileIds).toEqual(["personal"]);
+	});
+
+	test("counter-scoped cooldowns isolate gemini vs 3p, merge longest-wins MAX, and heal ONLY cooldown_timed", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// Put default into counter:gemini cooldown for 10m
+		const tenMinMs = fakeClock.clock.now() + 600_000;
+		const firstCd = router.recordError(
+			"default",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Gemini quota reached",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: tenMinMs,
+			},
+			"gemini",
+		);
+		expect(firstCd?.scope).toBe("counter:gemini");
+		expect(firstCd?.untilMs).toBe(tenMinMs);
+
+		// Shorter second error (2m) MUST NOT shorten cooldown (longest-wins MAX merge)
+		const secondCd = router.recordError(
+			"default",
+			{
+				kind: "rate_limit",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Short retry",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: fakeClock.clock.now() + 120_000,
+			},
+			"gemini",
+		);
+		expect(secondCd?.untilMs).toBe(tenMinMs);
+		expect(secondCd?.consecutiveErrors).toBe(2);
+
+		// counter:gemini is blocked, but counter:3p on the SAME profile is still healthy!
+		const geminiBlocked = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(geminiBlocked.ok).toBe(false);
+
+		const claudeAllowed = await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" });
+		expect(claudeAllowed.ok).toBe(true);
+		if (claudeAllowed.ok) {
+			expect(claudeAllowed.profile.id).toBe("default");
+		}
+
+		// healFromQuota: default has reclaimAbovePct = 25 (reservePct = 15).
+		// At 20% remaining -> NOT above reclaimAbovePct (25%), stays in cooldown!
+		const lowSnapshot: QuotaSnapshot = {
+			profileId: "default",
+			fetchedAtMs: fakeClock.clock.now(),
+			buckets: {
+				"gemini-5h": { id: "gemini-5h", name: "5h", group: "gemini", window: "5h", remainingFraction: 0.2 },
+				"gemini-weekly": { id: "gemini-weekly", name: "w", group: "gemini", window: "weekly", remainingFraction: 0.8 },
+			},
+		};
+		expect(router.healFromQuota(lowSnapshot)).toEqual([]);
+
+		// At 30% remaining (> 25%) -> heals counter:gemini cooldown_timed!
+		const healthySnapshot: QuotaSnapshot = {
+			profileId: "default",
+			fetchedAtMs: fakeClock.clock.now(),
+			buckets: {
+				"gemini-5h": { id: "gemini-5h", name: "5h", group: "gemini", window: "5h", remainingFraction: 0.3 },
+				"gemini-weekly": { id: "gemini-weekly", name: "w", group: "gemini", window: "weekly", remainingFraction: 0.8 },
+			},
+		};
+		expect(router.healFromQuota(healthySnapshot)).toEqual(["counter:gemini"]);
+
+		// auth_required blocks ALL scopes and is NEVER healed by quota snapshots
+		router.recordError(
+			"default",
+			classifyAgyError("UNAUTHENTICATED login required", 401, fakeClock.clock.now()),
+			"gemini",
+		);
+		expect(router.healFromQuota(healthySnapshot)).toEqual([]);
+
+		const blocked3p = await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" });
+		expect(blocked3p.ok).toBe(false);
+	});
+
+	test("half-open recovery admits at most 1 probe and transitions to healthy on success or back to cooldown on failure", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		// random() => 0.5 yields jitterFactor = 1.0 (exact 30s -> 60s -> 120s -> 300s)
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// 1st error with no resetsAtMs -> 30s fallback backoff
+		const cd1 = router.recordError(
+			"default",
+			{
+				kind: "rate_limit",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "429",
+				retryable: true,
+				rotatable: true,
+			},
+			"gemini",
+		);
+		expect(cd1?.untilMs).toBe(fakeClock.clock.now() + 30_000);
+
+		// Advance past 30s -> transitions to half_open
+		fakeClock.advance(30_000);
+
+		// Probe #1 admitted
+		const probe1 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe1.ok).toBe(true);
+
+		// Concurrent Probe #2 MUST be blocked while Probe #1 is in flight!
+		const probe2 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe2.ok).toBe(false);
+		if (!probe2.ok) {
+			expect(probe2.code).toBe("all_profiles_blocked");
+		}
+
+		// Probe #1 fails -> re-enters cooldown_timed with 2nd step (60s)
+		const cd2 = router.recordError(
+			"default",
+			{
+				kind: "rate_limit",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "429 again",
+				retryable: true,
+				rotatable: true,
+			},
+			"gemini",
+		);
+		expect(cd2?.state).toBe("cooldown_timed");
+		expect(cd2?.consecutiveErrors).toBe(2);
+		expect(cd2?.untilMs).toBe(fakeClock.clock.now() + 60_000);
+
+		// Advance 60s -> probe succeeds -> transitions to healthy, multiple requests admitted
+		fakeClock.advance(60_000);
+		const probe3 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe3.ok).toBe(true);
+		router.recordSuccess("default", "gemini");
+
+		const postHeal1 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		const postHeal2 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(postHeal1.ok).toBe(true);
+		expect(postHeal2.ok).toBe(true);
+	});
+
+	test("paid-overflow fail-closed gate enforces allowPaidOverflow === true and monthly budget adapter", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "no-paid",
+				match: { projectRoot: "/work/free-only" },
+				profileId: "work",
+				overflow: ["gemini-payg"],
+				allowPaidOverflow: false,
+			},
+			{
+				id: "with-paid",
+				match: { projectRoot: "/work/paid-ok" },
+				profileId: "work",
+				overflow: ["gemini-payg"],
+				allowPaidOverflow: true,
+				notifyOnOverflow: true,
+			},
+		]);
+
+		let withinBudget = true;
+		const selectedDecisions: RouteDecision[] = [];
+		const adapter: RouterPolicyAdapter = {
+			name: "test-budget-adapter",
+			async isWithinMonthlyBudget(): Promise<boolean> {
+				return withinBudget;
+			},
+			onRouteSelected(decision) {
+				selectedDecisions.push(decision);
+			},
+		};
+
+		const router = new AccountRouter({
+			profileStore: store,
+			policyAdapters: [adapter],
+			clock: fakeClock.clock,
+		});
+
+		// Put "work" in cooldown
+		router.recordError(
+			"work",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Exhausted",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: fakeClock.clock.now() + 600_000,
+			},
+			"gemini",
+		);
+
+		// Rule with allowPaidOverflow: false MUST skip metered profile and fail closed!
+		const blockedNoPaid = await router.selectProfile({
+			cwd: "/work/free-only",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(blockedNoPaid.ok).toBe(false);
+		if (!blockedNoPaid.ok) {
+			expect(blockedNoPaid.code).toBe("all_profiles_blocked");
+		}
+
+		// Rule with allowPaidOverflow: true AND withinBudget: true overflows with notifyUser: true
+		const paidOk = await router.selectProfile({
+			cwd: "/work/paid-ok",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(paidOk.ok).toBe(true);
+		if (paidOk.ok) {
+			expect(paidOk.profile.id).toBe("gemini-payg");
+			expect(paidOk.reason).toBe("overflow");
+			expect(paidOk.notifyUser).toBe(true);
+		}
+		expect(selectedDecisions).toHaveLength(1);
+
+		// When monthly budget is exceeded, metered overflow is blocked (fail-closed)
+		withinBudget = false;
+		const overBudget = await router.selectProfile({
+			cwd: "/work/paid-ok",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(overBudget.ok).toBe(false);
+	});
+
+	test("ToS violation NEVER rotates/overflows to another profile and is never healed by quota", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "work-with-overflow",
+				match: { projectRoot: "/work/app" },
+				profileId: "work",
+				overflow: ["personal", "gemini-payg"],
+				allowPaidOverflow: true,
+			},
+		]);
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock });
+
+		const tosErr = classifyAgyError("403 TOS_VIOLATION: Antigravity access suspended", 403, fakeClock.clock.now());
+		const entry = router.recordError("work", tosErr, "gemini", "gemini-4-neon");
+		expect(entry?.scope).toBe("auth");
+		expect(entry?.state).toBe("auth_required");
+		expect(entry?.reason).toContain("tos_violation:");
+
+		// Even with overflow: ["personal", "gemini-payg"] and allowPaidOverflow: true, MUST fail closed!
+		const outcome = await router.selectProfile({
+			cwd: "/work/app",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(outcome.ok).toBe(false);
+		if (!outcome.ok) {
+			expect(outcome.code).toBe("all_profiles_blocked");
+			expect(outcome.message).toMatch(/Terms of Service/i);
+		}
+
+		// Quota polling cannot heal ToS violation
+		expect(
+			router.healFromQuota({
+				profileId: "work",
+				fetchedAtMs: fakeClock.clock.now(),
+				buckets: {
+					"gemini-5h": { id: "gemini-5h", name: "5h", group: "gemini", window: "5h", remainingFraction: 1 },
+				},
+			}),
+		).toEqual([]);
+	});
+
+	test("RouterPolicyAdapter.evaluateCandidate filters disallowed candidates cleanly", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "subagent-rule",
+				match: { taskDepth: "subagent" },
+				profileId: "work",
+				overflow: ["personal"],
+			},
+		]);
+
+		const policyAdapter: RouterPolicyAdapter = {
+			name: "protect-foreground-work",
+			evaluateCandidate(profile, request) {
+				if (profile.id === "work" && (request.taskDepth ?? 0) > 0) {
+					return { allowed: false, reason: "subagents may not drain foreground work profile" };
+				}
+				return { allowed: true };
+			},
+		};
+
+		const router = new AccountRouter({
+			profileStore: store,
+			policyAdapters: [policyAdapter],
+			clock: fakeClock.clock,
+		});
+
+		const outcome = await router.selectProfile({
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+			taskDepth: 1,
+		});
+		expect(outcome.ok).toBe(true);
+		if (outcome.ok) {
+			expect(outcome.profile.id).toBe("personal");
+			expect(outcome.reason).toBe("overflow");
+			expect(outcome.overflowReason).toContain("subagents may not drain");
+		}
+	});
+
+	test("saveState & loadState persist atomic 0600 JSON with zero PII and longest-wins cooldown merge", () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const router1 = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		router1.pinSession("sess-persist", "work");
+		const longUntil = fakeClock.clock.now() + 900_000;
+		router1.recordError(
+			"work",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Quota reached for bob@example.com Bearer ya29.secret_token_value_1234567890",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: longUntil,
+			},
+			"gemini",
+		);
+		router1.saveState();
+
+		const stat = fs.statSync(router1.statePath);
+		expect(stat.mode & 0o777).toBe(0o600);
+
+		const rawText = fs.readFileSync(router1.statePath, "utf8");
+		expect(rawText).not.toContain("bob@example.com");
+		expect(rawText).not.toContain("ya29.");
+		expect(rawText).toContain(hashProfilePin("antigravity-native", "work"));
+
+		// Reload into fresh router with a shorter in-memory cooldown -> longest-wins MAX preserves longUntil
+		const router2 = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+		router2.recordError(
+			"work",
+			{
+				kind: "rate_limit",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Shorter cooldown",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: fakeClock.clock.now() + 60_000,
+			},
+			"gemini",
+		);
+		router2.loadState();
+
+		const restoredPin = router2.getSessionPin("sess-persist");
+		expect(restoredPin?.profileId).toBe("work");
+		expect(restoredPin?.explicit).toBe(true);
+
+		const workCd = router2.getCooldowns("work").find(cd => cd.scope === "counter:gemini");
+		expect(workCd?.untilMs).toBe(longUntil);
+		expect(workCd?.halfOpenProbeInFlight).toBe(false);
+	});
+});

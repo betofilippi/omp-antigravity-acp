@@ -1,0 +1,24 @@
+// Authentication entry for "antigravity-acp".
+//
+// `agy` exclusively owns OAuth sign-in, token storage, and token refresh
+// (Google Antigravity ToS §6(a)). Zero OAuth client secrets are stored or
+// refreshed by OMP, and no credentials are ever scraped from agy's disk state
+// or exported to remote auth brokers (`device-bound #true`).
+//
+// Supported official ACP authentication methods:
+//   - oauth-personal   (Google consumer Antigravity plan via `agy acp --login`)
+//   - oauth-business   (Gemini Enterprise / Google Workspace via `agy acp --login`)
+//   - gemini-api-key   (Official metered Gemini Developer API key via env var)
+//   - agent-platform   (Official Google Cloud Vertex AI / ADC via `agy acp`)
+auth "antigravity-acp" {
+	name "Antigravity ACP (Gemini, Claude)"
+	connected-name "Antigravity ACP"
+	device-bound #true
+	allows-missing-api-key #true
+	native-auth-api "antigravity-acp"
+	login "custom" hook="antigravity-acp"
+	refresh "none"
+	sign-out hook="antigravity-acp" label="Sign out of Antigravity profile"
+	login-notice "Authentication is managed directly by the official agy binary (oauth-personal, oauth-business, gemini-api-key, agent-platform)."
+	active-notice "Using Antigravity ACP"
+}

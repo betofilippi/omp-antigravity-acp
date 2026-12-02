@@ -1,0 +1,972 @@
+/**
+ * Dual-mode Antigravity profile registry and process-environment builder.
+ *
+ * Supports:
+ * - Zero-config `default` profile using the user's native `~/.gemini` and OS keyring.
+ * - Named `isolated` profiles (e.g. `work`, `personal`, `client-a`) under
+ *   `<rootDir>/profiles/<id>/.gemini/{antigravity-cli,config}` with `0700` dirs
+ *   and `0600` metadata files, strict `realpath` containment, and zero symlinks.
+ * - Metered overflow profiles (`gemini-api-key`, `agent-platform`) whose API keys
+ *   are resolved dynamically from parent environment variables and NEVER written to disk.
+ *
+ * Strictly Google ToS §6 compliant: `agy` exclusively owns all OAuth sign-in and
+ * token storage via official `agy acp --login`.
+ */
+
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+	AGY_DISABLE_AUTO_UPDATE_ENV_KEY,
+	AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
+	ISOLATED_PROFILE_SCRUB_ENV_KEYS,
+	assertCompliantAgyArgs,
+	redactSecrets,
+} from "./compliance.ts";
+import type {
+	AccountProfile,
+	AcpAuthMethodId,
+	AgyCommandRunner,
+	BillingClass,
+	BridgeLogger,
+	Clock,
+	ProfileKind,
+	ProfileStorageMode,
+	ProfilesConfigFile,
+	RoutingRule,
+	SubprocessResult,
+} from "./types.ts";
+
+// ============================================================================
+// Constants & Validation Helpers
+// ============================================================================
+
+const DEFAULT_PROFILE_ID = "default";
+const DEFAULT_MAX_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_LOGIN_TIMEOUT_MS = 120_000;
+const SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SAFE_ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const RAW_SECRET_PREFIX_RE = /^(?:ya29\.|AIza[0-9A-Za-z_-]{20,}|1\/\/[0-9A-Za-z_-]{15,}|sk-[A-Za-z0-9_-]{15,}|Bearer\s+)/i;
+
+const VALID_PROFILE_KINDS: ReadonlySet<string> = new Set<ProfileKind>([
+	"agy-acp",
+	"gemini-api-key",
+	"agent-platform",
+]);
+
+const VALID_AUTH_METHODS: ReadonlySet<string> = new Set<AcpAuthMethodId>([
+	"oauth-personal",
+	"oauth-business",
+	"gemini-api-key",
+	"agent-platform",
+	"terminal-login",
+]);
+
+const VALID_BILLING_CLASSES: ReadonlySet<string> = new Set<BillingClass>(["subscription", "metered"]);
+const VALID_STORAGE_MODES: ReadonlySet<string> = new Set<ProfileStorageMode>(["default", "isolated"]);
+
+const SYSTEM_CLOCK: Clock = {
+	now: () => Date.now(),
+};
+
+// ============================================================================
+// Exported Interfaces & Default Runner
+// ============================================================================
+
+export interface ProfileEnvBuild {
+	args: string[];
+	env: Record<string, string | undefined>;
+	geminiDir?: string;
+	appDataDir?: string;
+	profileHome?: string;
+}
+
+export interface ProfileStoreOptions {
+	rootDir: string;
+	platform?: NodeJS.Platform;
+	env?: Record<string, string | undefined>;
+	clock?: Clock;
+	logger?: BridgeLogger;
+}
+
+export interface IsolatedProfileDirs {
+	profileRoot: string;
+	geminiDir: string;
+	appDataDir: string;
+	configDir: string;
+}
+
+export interface MacOsKeychainSafetyReport {
+	safe: boolean;
+	platform: NodeJS.Platform;
+	warning?: string;
+	recommendation?: string;
+}
+
+export interface RemoveProfileOptions {
+	deleteIsolatedDir?: boolean;
+	force?: boolean;
+}
+
+export interface PruneArtifactsResult {
+	removedLogs: number;
+	removedLocks: number;
+}
+
+export interface OfficialLoginOptions {
+	binaryPath: string;
+	runner?: AgyCommandRunner;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	allowUnsafeMacOsIsolated?: boolean;
+}
+
+export interface OfficialLoginResult {
+	ok: boolean;
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+	macOsSafety: MacOsKeychainSafetyReport;
+}
+
+/**
+ * Default Bun subprocess runner implementing `AgyCommandRunner`.
+ */
+export function createBunAgyCommandRunner(): AgyCommandRunner {
+	return {
+		async exec(binaryPath, args, options): Promise<SubprocessResult> {
+			const cleanEnv: Record<string, string> = {};
+			for (const [key, value] of Object.entries(options.env)) {
+				if (value !== undefined) {
+					cleanEnv[key] = value;
+				}
+			}
+
+			const proc = Bun.spawn([binaryPath, ...args], {
+				cwd: options.cwd,
+				env: cleanEnv,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+
+			let timedOut = false;
+			let aborted = false;
+			let timer: Timer | undefined;
+
+			const killProc = (): void => {
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			};
+
+			const onAbort = (): void => {
+				aborted = true;
+				killProc();
+			};
+
+			if (options.signal) {
+				if (options.signal.aborted) {
+					onAbort();
+				} else {
+					options.signal.addEventListener("abort", onAbort, { once: true });
+				}
+			}
+
+			if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+				timer = setTimeout(() => {
+					timedOut = true;
+					killProc();
+				}, options.timeoutMs);
+			}
+
+			try {
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+
+				if (timedOut) {
+					return {
+						exitCode: exitCode === 0 ? 124 : exitCode,
+						stdout,
+						stderr: stderr ? `${stderr}\nCommand timed out after ${options.timeoutMs}ms.` : `Command timed out after ${options.timeoutMs}ms.`,
+					};
+				}
+				if (aborted) {
+					return {
+						exitCode: exitCode === 0 ? 130 : exitCode,
+						stdout,
+						stderr: stderr ? `${stderr}\nCommand aborted.` : "Command aborted.",
+					};
+				}
+				return { exitCode, stdout, stderr };
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+				options.signal?.removeEventListener("abort", onAbort);
+			}
+		},
+	};
+}
+
+/**
+ * Validate a profile identifier strictly against path traversal and unsafe characters.
+ */
+export function validateProfileId(profileId: string): string {
+	const trimmed = profileId.trim();
+	if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) {
+		throw new Error(`Invalid profile id "${profileId}": path separators and traversal segments are forbidden.`);
+	}
+	if (!SAFE_PROFILE_ID_RE.test(trimmed)) {
+		throw new Error(
+			`Invalid profile id "${profileId}": must match ${SAFE_PROFILE_ID_RE.source} (alphanumeric, hyphens, underscores).`,
+		);
+	}
+	return trimmed;
+}
+
+// ============================================================================
+// ProfileStore
+// ============================================================================
+
+export class ProfileStore {
+	readonly #rootDir: string;
+	readonly #configPath: string;
+	readonly #profilesDir: string;
+	readonly #platform: NodeJS.Platform;
+	readonly #env: Record<string, string | undefined>;
+	readonly #clock: Clock;
+	readonly #logger?: BridgeLogger;
+
+	constructor(options: ProfileStoreOptions) {
+		this.#rootDir = path.resolve(options.rootDir);
+		this.#configPath = path.join(this.#rootDir, "profiles.json");
+		this.#profilesDir = path.join(this.#rootDir, "profiles");
+		this.#platform = options.platform ?? process.platform;
+		this.#env = options.env ?? process.env;
+		this.#clock = options.clock ?? SYSTEM_CLOCK;
+		this.#logger = options.logger;
+	}
+
+	get rootDir(): string {
+		return this.#rootDir;
+	}
+
+	get configPath(): string {
+		return this.#configPath;
+	}
+
+	get profilesDir(): string {
+		return this.#profilesDir;
+	}
+
+	/**
+	 * Load profiles configuration from `<rootDir>/profiles.json`.
+	 * Auto-creates a sane default config with 1 `default` profile on first run.
+	 */
+	load(): ProfilesConfigFile {
+		if (!fs.existsSync(this.#configPath)) {
+			const initial = this.#createDefaultConfig();
+			this.save(initial);
+			return structuredClone(initial);
+		}
+
+		const raw = fs.readFileSync(this.#configPath, "utf8");
+		const parsed = JSON.parse(raw) as unknown;
+		return this.#normalizeConfig(parsed);
+	}
+
+	/**
+	 * Atomically persist `ProfilesConfigFile` with `0o700` parent dir and `0o600` file mode.
+	 * Strips unknown fields, rejects raw API keys in `apiKeyEnvVar`, and redacts secrets/emails.
+	 */
+	save(config: ProfilesConfigFile): void {
+		const sanitized = this.#sanitizeConfigForDisk(config);
+		const serialized = `${JSON.stringify(sanitized, null, 2)}\n`;
+
+		this.#ensureDirectoryMode(this.#rootDir, 0o700);
+		const tmpName = `.profiles.json.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+		const tmpPath = path.join(this.#rootDir, tmpName);
+
+		try {
+			fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+			fs.chmodSync(tmpPath, 0o600);
+			fs.renameSync(tmpPath, this.#configPath);
+		} catch (err) {
+			try {
+				if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+			} catch {
+				// Best-effort cleanup.
+			}
+			throw err;
+		}
+	}
+
+	getProfile(id: string): AccountProfile | undefined {
+		const config = this.load();
+		return config.profiles.find(profile => profile.id === id);
+	}
+
+	listProfiles(): AccountProfile[] {
+		return this.load().profiles;
+	}
+
+	upsertProfile(profile: AccountProfile): AccountProfile {
+		const sanitizedProfile = this.#sanitizeProfile(profile);
+		const config = this.load();
+		const existingIdx = config.profiles.findIndex(item => item.id === sanitizedProfile.id);
+
+		if (existingIdx >= 0) {
+			const existing = config.profiles[existingIdx];
+			sanitizedProfile.createdAt = existing?.createdAt ?? sanitizedProfile.createdAt;
+			config.profiles[existingIdx] = sanitizedProfile;
+		} else {
+			sanitizedProfile.createdAt = sanitizedProfile.createdAt ?? new Date(this.#clock.now()).toISOString();
+			config.profiles.push(sanitizedProfile);
+		}
+
+		this.save(config);
+		return structuredClone(sanitizedProfile);
+	}
+
+	removeProfile(id: string, options?: RemoveProfileOptions): boolean {
+		const config = this.load();
+		const idx = config.profiles.findIndex(profile => profile.id === id);
+		if (idx < 0) return false;
+
+		const target = config.profiles[idx];
+		if (!target) return false;
+
+		if ((target.id === DEFAULT_PROFILE_ID || target.storage === "default") && options?.force !== true) {
+			throw new Error(
+				`Refusing to remove default profile "${target.id}" without { force: true } to protect ~/.gemini.`,
+			);
+		}
+
+		config.profiles.splice(idx, 1);
+
+		// Clean references in routing rules.
+		for (const rule of config.rules) {
+			if (rule.overflow) {
+				rule.overflow = rule.overflow.filter(overflowId => overflowId !== id);
+			}
+		}
+
+		if (config.defaultProfileId === id) {
+			const replacement = config.profiles.find(profile => profile.enabled) ?? config.profiles[0];
+			config.defaultProfileId = replacement?.id ?? DEFAULT_PROFILE_ID;
+		}
+
+		this.save(config);
+
+		if (options?.deleteIsolatedDir === true && target.storage === "isolated") {
+			this.#removeIsolatedProfileDir(target.id);
+		}
+
+		return true;
+	}
+
+	/**
+	 * Create `<rootDir>/profiles/<sanitizedId>/.gemini/{antigravity-cli,config}` with `0o700`,
+	 * rejecting path traversal and symlinks via `lstatSync` and `realpathSync` containment checks.
+	 * NEVER creates cross-profile symlinks.
+	 */
+	ensureIsolatedDirs(profileId: string): IsolatedProfileDirs {
+		const sanitizedId = validateProfileId(profileId);
+		this.#ensureDirectoryMode(this.#rootDir, 0o700);
+		this.#ensureDirectoryMode(this.#profilesDir, 0o700);
+
+		const realProfilesBase = fs.realpathSync(this.#profilesDir);
+		const profileRoot = path.join(this.#profilesDir, sanitizedId);
+		const geminiDir = path.join(profileRoot, ".gemini");
+		const appDataDir = path.join(geminiDir, "antigravity-cli");
+		const configDir = path.join(geminiDir, "config");
+
+		const targets = [profileRoot, geminiDir, appDataDir, configDir];
+		for (const dirPath of targets) {
+			this.#assertNotSymlink(dirPath);
+			this.#ensureDirectoryMode(dirPath, 0o700);
+			this.#assertContainedRealPath(realProfilesBase, dirPath);
+		}
+
+		return {
+			profileRoot: fs.realpathSync(profileRoot),
+			geminiDir: fs.realpathSync(geminiDir),
+			appDataDir: fs.realpathSync(appDataDir),
+			configDir: fs.realpathSync(configDir),
+		};
+	}
+
+	/**
+	 * Build subprocess CLI arguments and environment for spawning `agy acp`.
+	 *
+	 * - Always sets `AGY_CLI_DISABLE_AUTO_UPDATE="true"`.
+	 * - `storage: "default"`: preserves real `$HOME` and native keyring untouched.
+	 * - `storage: "isolated"`: preserves real `$HOME` (for host git/ssh/tools), passes
+	 *   `--gemini-dir` and `--app-data-dir`, scrubs cross-profile env vars, and applies
+	 *   Linux keyring/D-Bus isolation.
+	 * - `kind: "gemini-api-key"`: resolves `profile.apiKeyEnvVar` dynamically from parent env.
+	 */
+	buildAgyRuntimeEnv(profile: AccountProfile): ProfileEnvBuild {
+		const env: Record<string, string | undefined> = { ...this.#env };
+		const args: string[] = [];
+		let geminiDir: string | undefined;
+		let appDataDir: string | undefined;
+		let profileHome: string | undefined;
+
+		if (profile.storage === "isolated") {
+			const sanitizedId = validateProfileId(profile.id);
+			profileHome = path.join(this.#profilesDir, sanitizedId);
+			geminiDir = path.join(profileHome, ".gemini");
+			appDataDir = path.join(geminiDir, "antigravity-cli");
+
+			args.push("--gemini-dir", geminiDir, "--app-data-dir", appDataDir);
+
+			for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
+				delete env[key];
+			}
+
+			if (this.#platform === "linux") {
+				env.SSH_TTY = `omp-profile-${sanitizedId}`;
+				env.DBUS_SESSION_BUS_ADDRESS = `unix:path=/nonexistent/omp-${sanitizedId}`;
+			}
+		}
+
+		if (profile.kind === "gemini-api-key") {
+			delete env.GEMINI_API_KEY;
+			if (profile.apiKeyEnvVar) {
+				this.#assertValidApiKeyEnvVar(profile.apiKeyEnvVar);
+				const resolvedKey = this.#env[profile.apiKeyEnvVar];
+				if (resolvedKey && resolvedKey.trim().length > 0) {
+					env.GEMINI_API_KEY = resolvedKey;
+				} else {
+					this.#logger?.warn("Configured apiKeyEnvVar is not set in environment", {
+						profileId: profile.id,
+						apiKeyEnvVar: profile.apiKeyEnvVar,
+					});
+				}
+			}
+		} else if (profile.kind === "agent-platform" && profile.vertexConfig) {
+			if (profile.vertexConfig.project) {
+				env.GOOGLE_CLOUD_PROJECT = profile.vertexConfig.project;
+			}
+			if (profile.vertexConfig.location) {
+				env.GOOGLE_CLOUD_LOCATION = profile.vertexConfig.location;
+			}
+		}
+
+		env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
+		assertCompliantAgyArgs(args);
+
+		return {
+			args,
+			env,
+			geminiDir,
+			appDataDir,
+			profileHome,
+		};
+	}
+
+	/**
+	 * Build subprocess environment for read-only `agy usage --json`.
+	 * Because `agy usage` does not accept `--gemini-dir`/`--app-data-dir`, isolated
+	 * profiles set `HOME=<profileRoot>` solely for this read-only probe.
+	 */
+	buildUsageProbeEnv(profile: AccountProfile): ProfileEnvBuild {
+		const env: Record<string, string | undefined> = { ...this.#env };
+		let geminiDir: string | undefined;
+		let appDataDir: string | undefined;
+		let profileHome: string | undefined;
+
+		// Never leak unrelated API keys into subscription quota probes.
+		delete env.GEMINI_API_KEY;
+		delete env.GOOGLE_API_KEY;
+
+		if (profile.storage === "isolated") {
+			const sanitizedId = validateProfileId(profile.id);
+			profileHome = path.join(this.#profilesDir, sanitizedId);
+			geminiDir = path.join(profileHome, ".gemini");
+			appDataDir = path.join(geminiDir, "antigravity-cli");
+
+			for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
+				delete env[key];
+			}
+
+			env.HOME = profileHome;
+			if (this.#platform === "linux") {
+				env.SSH_TTY = `omp-profile-${sanitizedId}`;
+				env.DBUS_SESSION_BUS_ADDRESS = `unix:path=/nonexistent/omp-${sanitizedId}`;
+			}
+		}
+
+		env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
+
+		return {
+			args: [],
+			env,
+			geminiDir,
+			appDataDir,
+			profileHome,
+		};
+	}
+
+	/**
+	 * Detect macOS Keychain reuse hazard in `agy >= 1.5.16` for isolated OAuth profiles.
+	 */
+	checkMacOsKeychainSafety(profile: AccountProfile): MacOsKeychainSafetyReport {
+		const usesOAuth =
+			profile.kind === "agy-acp" &&
+			profile.authMethod !== "gemini-api-key" &&
+			profile.authMethod !== "agent-platform";
+
+		if (this.#platform === "darwin" && profile.storage === "isolated" && usesOAuth) {
+			return {
+				safe: false,
+				platform: this.#platform,
+				warning:
+					"macOS Keychain isolation warning: agy >= 1.5.16 reuses an unlocked macOS login Keychain even when SSH_TTY and --gemini-dir/--app-data-dir are set, risking silent cross-profile credential collision.",
+				recommendation:
+					"On macOS, keep a single `default` agy-acp profile and use official metered `gemini-api-key` or `agent-platform` overflow until Google provides a file-store flag.",
+			};
+		}
+
+		return {
+			safe: true,
+			platform: this.#platform,
+		};
+	}
+
+	/**
+	 * Prune stale logs (> maxLogAgeMs, default 7d) and orphaned `presence/*.lock` files
+	 * for dead PIDs inside an isolated profile's `antigravity-cli` directory.
+	 */
+	pruneIsolatedArtifacts(profileId: string, maxLogAgeMs = DEFAULT_MAX_LOG_AGE_MS): PruneArtifactsResult {
+		const sanitizedId = validateProfileId(profileId);
+		const profileRoot = path.join(this.#profilesDir, sanitizedId);
+		if (!fs.existsSync(profileRoot) || !fs.existsSync(this.#profilesDir)) {
+			return { removedLogs: 0, removedLocks: 0 };
+		}
+
+		const realProfilesBase = fs.realpathSync(this.#profilesDir);
+		this.#assertNotSymlink(profileRoot);
+		this.#assertContainedRealPath(realProfilesBase, profileRoot);
+
+		const appDataDir = path.join(profileRoot, ".gemini", "antigravity-cli");
+		if (!fs.existsSync(appDataDir)) {
+			return { removedLogs: 0, removedLocks: 0 };
+		}
+		this.#assertNotSymlink(appDataDir);
+		this.#assertContainedRealPath(realProfilesBase, appDataDir);
+
+		const nowMs = this.#clock.now();
+		let removedLogs = 0;
+		let removedLocks = 0;
+
+		const logDir = path.join(appDataDir, "log");
+		if (fs.existsSync(logDir) && !fs.lstatSync(logDir).isSymbolicLink()) {
+			this.#assertContainedRealPath(realProfilesBase, logDir);
+			for (const entry of fs.readdirSync(logDir)) {
+				const fullPath = path.join(logDir, entry);
+				const stat = fs.lstatSync(fullPath);
+				if (!stat.isFile() || stat.isSymbolicLink()) continue;
+				if (nowMs - stat.mtimeMs > maxLogAgeMs) {
+					fs.unlinkSync(fullPath);
+					removedLogs += 1;
+				}
+			}
+		}
+
+		const presenceDir = path.join(appDataDir, "presence");
+		if (fs.existsSync(presenceDir) && !fs.lstatSync(presenceDir).isSymbolicLink()) {
+			this.#assertContainedRealPath(realProfilesBase, presenceDir);
+			for (const entry of fs.readdirSync(presenceDir)) {
+				if (!entry.endsWith(".lock")) continue;
+				const fullPath = path.join(presenceDir, entry);
+				const stat = fs.lstatSync(fullPath);
+				if (!stat.isFile() || stat.isSymbolicLink()) continue;
+
+				const pid = extractPidFromLockFile(entry, fullPath);
+				if (pid !== undefined) {
+					if (!isPidAlive(pid)) {
+						fs.unlinkSync(fullPath);
+						removedLocks += 1;
+					}
+				} else if (nowMs - stat.mtimeMs > maxLogAgeMs) {
+					fs.unlinkSync(fullPath);
+					removedLocks += 1;
+				}
+			}
+		}
+
+		return { removedLogs, removedLocks };
+	}
+
+	/**
+	 * Run the official `agy acp --login` flow for a registered profile.
+	 * Never reads or extracts OAuth tokens from disk or keyring.
+	 */
+	async runOfficialLogin(profileId: string, options: OfficialLoginOptions): Promise<OfficialLoginResult> {
+		const profile = this.getProfile(profileId);
+		if (!profile) {
+			throw new Error(`Unknown Antigravity profile "${profileId}". Register the profile before login.`);
+		}
+
+		const macOsSafety = this.checkMacOsKeychainSafety(profile);
+		if (!macOsSafety.safe) {
+			this.#logger?.warn(macOsSafety.warning ?? "macOS Keychain safety warning", {
+				profileId: profile.id,
+				platform: macOsSafety.platform,
+			});
+			if (options.allowUnsafeMacOsIsolated !== true) {
+				return {
+					ok: false,
+					exitCode: 1,
+					stdout: "",
+					stderr: `${macOsSafety.warning ?? ""} ${macOsSafety.recommendation ?? ""}`.trim(),
+					macOsSafety,
+				};
+			}
+		}
+
+		if (profile.storage === "isolated") {
+			this.ensureIsolatedDirs(profile.id);
+		}
+
+		const envBuild = this.buildAgyRuntimeEnv(profile);
+		const args = ["acp", "--login", ...envBuild.args];
+		assertCompliantAgyArgs(args);
+
+		const runner = options.runner ?? createBunAgyCommandRunner();
+		const res = await runner.exec(options.binaryPath, args, {
+			env: envBuild.env,
+			timeoutMs: options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS,
+			signal: options.signal,
+		});
+
+		return {
+			ok: res.exitCode === 0,
+			exitCode: res.exitCode,
+			stdout: redactSecrets(res.stdout),
+			stderr: redactSecrets(res.stderr),
+			macOsSafety,
+		};
+	}
+
+	// ========================================================================
+	// Private Helpers
+	// ========================================================================
+
+	#createDefaultConfig(): ProfilesConfigFile {
+		return {
+			version: 1,
+			defaultProfileId: DEFAULT_PROFILE_ID,
+			profiles: [
+				{
+					id: DEFAULT_PROFILE_ID,
+					label: "Default (~/.gemini)",
+					kind: "agy-acp",
+					authMethod: "oauth-personal",
+					billingClass: "subscription",
+					storage: "default",
+					priority: 0,
+					reservePct: 15,
+					reclaimAbovePct: 25,
+					maxInFlight: 4,
+					enabled: true,
+					createdAt: new Date(this.#clock.now()).toISOString(),
+				},
+			],
+			rules: [],
+			interceptCompaction: false,
+			silenceWarningMs: 600_000,
+			inactivityTimeoutMin: 0,
+			stepDisplay: "inline",
+		};
+	}
+
+	#normalizeConfig(raw: unknown): ProfilesConfigFile {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+			throw new Error(`Invalid profiles configuration at ${this.#configPath}: expected JSON object.`);
+		}
+		const obj = raw as Record<string, unknown>;
+		const rawProfiles = Array.isArray(obj.profiles) ? obj.profiles : [];
+		const profiles: AccountProfile[] = rawProfiles.map(entry => this.#sanitizeProfile(entry as AccountProfile));
+		const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
+		const rules: RoutingRule[] = rawRules.map(entry => this.#sanitizeRule(entry as RoutingRule));
+		const defaultProfileId =
+			typeof obj.defaultProfileId === "string" && obj.defaultProfileId.trim()
+				? obj.defaultProfileId.trim()
+				: (profiles[0]?.id ?? DEFAULT_PROFILE_ID);
+
+		const stepDisplay =
+			obj.stepDisplay === "inline" || obj.stepDisplay === "cards" || obj.stepDisplay === "off"
+				? obj.stepDisplay
+				: "inline";
+
+		return {
+			version: 1,
+			defaultProfileId,
+			profiles,
+			rules,
+			interceptCompaction: obj.interceptCompaction === true,
+			silenceWarningMs:
+				typeof obj.silenceWarningMs === "number" && Number.isFinite(obj.silenceWarningMs)
+					? obj.silenceWarningMs
+					: 600_000,
+			inactivityTimeoutMin:
+				typeof obj.inactivityTimeoutMin === "number" && Number.isFinite(obj.inactivityTimeoutMin)
+					? obj.inactivityTimeoutMin
+					: 0,
+			stepDisplay,
+		};
+	}
+
+	#sanitizeConfigForDisk(config: ProfilesConfigFile): ProfilesConfigFile {
+		const seenIds = new Set<string>();
+		const profiles: AccountProfile[] = [];
+		for (const profile of config.profiles) {
+			const clean = this.#sanitizeProfile(profile);
+			if (seenIds.has(clean.id)) {
+				throw new Error(`Duplicate profile id "${clean.id}" in profiles configuration.`);
+			}
+			seenIds.add(clean.id);
+			profiles.push(clean);
+		}
+
+		const rules: RoutingRule[] = (config.rules ?? []).map(rule => this.#sanitizeRule(rule));
+		const defaultProfileId = config.defaultProfileId ? validateProfileId(config.defaultProfileId) : DEFAULT_PROFILE_ID;
+
+		return {
+			version: 1,
+			defaultProfileId,
+			profiles,
+			rules,
+			interceptCompaction: config.interceptCompaction === true,
+			silenceWarningMs: config.silenceWarningMs ?? 600_000,
+			inactivityTimeoutMin: config.inactivityTimeoutMin ?? 0,
+			stepDisplay: config.stepDisplay ?? "inline",
+		};
+	}
+
+	#sanitizeProfile(profile: AccountProfile): AccountProfile {
+		if (!profile || typeof profile !== "object") {
+			throw new Error("Invalid profile record: expected object.");
+		}
+		const id = validateProfileId(profile.id);
+		if (!VALID_PROFILE_KINDS.has(profile.kind)) {
+			throw new Error(`Invalid profile kind "${String(profile.kind)}" for profile "${id}".`);
+		}
+		if (!VALID_AUTH_METHODS.has(profile.authMethod)) {
+			throw new Error(`Invalid authMethod "${String(profile.authMethod)}" for profile "${id}".`);
+		}
+		if (!VALID_BILLING_CLASSES.has(profile.billingClass)) {
+			throw new Error(`Invalid billingClass "${String(profile.billingClass)}" for profile "${id}".`);
+		}
+		if (!VALID_STORAGE_MODES.has(profile.storage)) {
+			throw new Error(`Invalid storage mode "${String(profile.storage)}" for profile "${id}".`);
+		}
+
+		let apiKeyEnvVar: string | undefined;
+		if (profile.apiKeyEnvVar !== undefined && profile.apiKeyEnvVar !== "") {
+			this.#assertValidApiKeyEnvVar(profile.apiKeyEnvVar);
+			apiKeyEnvVar = profile.apiKeyEnvVar;
+		}
+
+		const label = sanitizeDisplayMetadata(profile.label || id);
+
+		let vertexConfig: { project?: string; location?: string } | undefined;
+		if (profile.vertexConfig && typeof profile.vertexConfig === "object") {
+			const project =
+				typeof profile.vertexConfig.project === "string" && profile.vertexConfig.project.trim()
+					? sanitizeDisplayMetadata(profile.vertexConfig.project.trim())
+					: undefined;
+			const location =
+				typeof profile.vertexConfig.location === "string" && profile.vertexConfig.location.trim()
+					? sanitizeDisplayMetadata(profile.vertexConfig.location.trim())
+					: undefined;
+			if (project || location) {
+				vertexConfig = {
+					...(project ? { project } : {}),
+					...(location ? { location } : {}),
+				};
+			}
+		}
+
+		const out: AccountProfile = {
+			id,
+			label,
+			kind: profile.kind,
+			authMethod: profile.authMethod,
+			billingClass: profile.billingClass,
+			storage: profile.storage,
+			priority: typeof profile.priority === "number" && Number.isFinite(profile.priority) ? profile.priority : 0,
+			enabled: profile.enabled !== false,
+		};
+
+		if (apiKeyEnvVar !== undefined) out.apiKeyEnvVar = apiKeyEnvVar;
+		if (vertexConfig !== undefined) out.vertexConfig = vertexConfig;
+		if (typeof profile.reservePct === "number" && Number.isFinite(profile.reservePct)) {
+			out.reservePct = Math.max(0, Math.min(100, profile.reservePct));
+		}
+		if (typeof profile.reclaimAbovePct === "number" && Number.isFinite(profile.reclaimAbovePct)) {
+			out.reclaimAbovePct = Math.max(0, Math.min(100, profile.reclaimAbovePct));
+		}
+		if (typeof profile.maxInFlight === "number" && Number.isFinite(profile.maxInFlight)) {
+			out.maxInFlight = Math.max(1, Math.floor(profile.maxInFlight));
+		}
+		if (typeof profile.monthlyBudgetUsd === "number" && Number.isFinite(profile.monthlyBudgetUsd)) {
+			out.monthlyBudgetUsd = Math.max(0, profile.monthlyBudgetUsd);
+		}
+		if (typeof profile.createdAt === "string" && profile.createdAt.trim()) {
+			out.createdAt = profile.createdAt.trim();
+		}
+
+		return out;
+	}
+
+	#sanitizeRule(rule: RoutingRule): RoutingRule {
+		if (!rule || typeof rule !== "object" || !rule.id || !rule.profileId) {
+			throw new Error("Invalid routing rule: id and profileId are required.");
+		}
+		const matchSrc = rule.match ?? {};
+		const match: RoutingRule["match"] = {};
+		if (typeof matchSrc.projectRoot === "string" && matchSrc.projectRoot.trim()) {
+			match.projectRoot = matchSrc.projectRoot.trim();
+		}
+		if (typeof matchSrc.workspaceGlob === "string" && matchSrc.workspaceGlob.trim()) {
+			match.workspaceGlob = matchSrc.workspaceGlob.trim();
+		}
+		if (typeof matchSrc.agentRole === "string" && matchSrc.agentRole.trim()) {
+			match.agentRole = matchSrc.agentRole.trim();
+		}
+		if (
+			matchSrc.taskDepth === "foreground" ||
+			matchSrc.taskDepth === "subagent" ||
+			(typeof matchSrc.taskDepth === "number" && Number.isFinite(matchSrc.taskDepth))
+		) {
+			match.taskDepth = matchSrc.taskDepth;
+		}
+		if (matchSrc.modelFamily === "gemini" || matchSrc.modelFamily === "3p") {
+			match.modelFamily = matchSrc.modelFamily;
+		}
+
+		const out: RoutingRule = {
+			id: sanitizeDisplayMetadata(rule.id),
+			match,
+			profileId: validateProfileId(rule.profileId),
+		};
+		if (typeof rule.description === "string" && rule.description.trim()) {
+			out.description = sanitizeDisplayMetadata(rule.description.trim());
+		}
+		if (Array.isArray(rule.overflow) && rule.overflow.length > 0) {
+			out.overflow = rule.overflow.map(item => validateProfileId(item));
+		}
+		if (rule.allowPaidOverflow !== undefined) {
+			out.allowPaidOverflow = rule.allowPaidOverflow === true;
+		}
+		if (rule.notifyOnOverflow !== undefined) {
+			out.notifyOnOverflow = rule.notifyOnOverflow !== false;
+		}
+		return out;
+	}
+
+	#assertValidApiKeyEnvVar(name: string): void {
+		if (RAW_SECRET_PREFIX_RE.test(name) || !SAFE_ENV_VAR_NAME_RE.test(name)) {
+			throw new Error(
+				"Invalid apiKeyEnvVar: must be an environment variable name (e.g. GEMINI_API_KEY), never a raw secret key.",
+			);
+		}
+	}
+
+	#ensureDirectoryMode(dirPath: string, mode: number): void {
+		if (!fs.existsSync(dirPath)) {
+			fs.mkdirSync(dirPath, { recursive: true, mode });
+		}
+		fs.chmodSync(dirPath, mode);
+	}
+
+	#assertNotSymlink(targetPath: string): void {
+		try {
+			const stat = fs.lstatSync(targetPath);
+			if (stat.isSymbolicLink()) {
+				throw new Error(`Security violation blocked: symlink detected at isolated profile path "${targetPath}".`);
+			}
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return;
+			throw err;
+		}
+	}
+
+	#assertContainedRealPath(realBaseDir: string, targetPath: string): void {
+		const realTarget = fs.realpathSync(targetPath);
+		const prefix = realBaseDir.endsWith(path.sep) ? realBaseDir : `${realBaseDir}${path.sep}`;
+		if (realTarget !== realBaseDir && !realTarget.startsWith(prefix)) {
+			throw new Error(
+				`Security violation blocked: resolved path "${realTarget}" escapes isolated profiles directory "${realBaseDir}".`,
+			);
+		}
+	}
+
+	#removeIsolatedProfileDir(profileId: string): void {
+		const sanitizedId = validateProfileId(profileId);
+		if (!fs.existsSync(this.#profilesDir)) return;
+
+		const profileRoot = path.join(this.#profilesDir, sanitizedId);
+		if (!fs.existsSync(profileRoot)) return;
+
+		const realProfilesBase = fs.realpathSync(this.#profilesDir);
+		this.#assertNotSymlink(profileRoot);
+		this.#assertContainedRealPath(realProfilesBase, profileRoot);
+
+		fs.rmSync(profileRoot, { recursive: true, force: true });
+	}
+}
+
+// ============================================================================
+// Private Utility Functions
+// ============================================================================
+
+function sanitizeDisplayMetadata(value: string): string {
+	return redactSecrets(value).replace(EMAIL_RE, "<redacted-email>");
+}
+
+function extractPidFromLockFile(filename: string, fullPath: string): number | undefined {
+	try {
+		const content = fs.readFileSync(fullPath, "utf8").trim();
+		if (/^\d+$/.test(content)) {
+			const parsed = Number(content);
+			if (Number.isInteger(parsed) && parsed > 0) return parsed;
+		}
+		if (content.startsWith("{")) {
+			const parsedJson = JSON.parse(content) as Record<string, unknown>;
+			if (typeof parsedJson.pid === "number" && Number.isInteger(parsedJson.pid) && parsedJson.pid > 0) {
+				return parsedJson.pid;
+			}
+		}
+	} catch {
+		// Fall back to filename pattern.
+	}
+
+	const nameMatch = filename.match(/(?:^|[^0-9])(\d{1,9})\.lock$/);
+	if (nameMatch?.[1]) {
+		const parsed = Number(nameMatch[1]);
+		if (Number.isInteger(parsed) && parsed > 0) return parsed;
+	}
+	return undefined;
+}
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		return code === "EPERM";
+	}
+}

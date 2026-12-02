@@ -1,0 +1,375 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	AGY_DISABLE_AUTO_UPDATE_ENV_KEY,
+	AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
+	ISOLATED_PROFILE_SCRUB_ENV_KEYS,
+} from "../src/core/compliance.ts";
+import { ProfileStore, validateProfileId } from "../src/core/profiles.ts";
+import type { AccountProfile, AgyCommandRunner, Clock, SubprocessResult } from "../src/core/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "omp-agy-profiles-"): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function makeFakeClock(initialMs = 1_765_000_000_000): { clock: Clock; set(ms: number): void; advance(ms: number): void } {
+	let nowMs = initialMs;
+	return {
+		clock: { now: () => nowMs },
+		set(ms: number) {
+			nowMs = ms;
+		},
+		advance(ms: number) {
+			nowMs += ms;
+		},
+	};
+}
+
+function makeIsolatedProfile(overrides?: Partial<AccountProfile>): AccountProfile {
+	return {
+		id: "work",
+		label: "Work Profile",
+		kind: "agy-acp",
+		authMethod: "oauth-business",
+		billingClass: "subscription",
+		storage: "isolated",
+		priority: 1,
+		reservePct: 15,
+		reclaimAbovePct: 25,
+		maxInFlight: 4,
+		enabled: true,
+		...overrides,
+	};
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir && fs.existsSync(dir)) {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+describe("ProfileStore", () => {
+	test("auto-creates sane default config with 0700 parent dir and 0600 file mode", () => {
+		const rootDir = path.join(makeTempDir(), "nested-store");
+		const fakeClock = makeFakeClock();
+		const store = new ProfileStore({ rootDir, clock: fakeClock.clock, platform: "linux" });
+
+		const config = store.load();
+		expect(config.version).toBe(1);
+		expect(config.defaultProfileId).toBe("default");
+		expect(config.profiles).toHaveLength(1);
+
+		const def = config.profiles[0];
+		expect(def).toBeDefined();
+		expect(def?.id).toBe("default");
+		expect(def?.storage).toBe("default");
+		expect(def?.authMethod).toBe("oauth-personal");
+		expect(def?.billingClass).toBe("subscription");
+		expect(def?.priority).toBe(0);
+		expect(def?.reservePct).toBe(15);
+		expect(def?.maxInFlight).toBe(4);
+		expect(def?.enabled).toBe(true);
+
+		const dirStat = fs.statSync(rootDir);
+		const fileStat = fs.statSync(store.configPath);
+		expect(dirStat.mode & 0o777).toBe(0o700);
+		expect(fileStat.mode & 0o777).toBe(0o600);
+	});
+
+	test("CRUD operations persist cleanly and protect default profile unless forced", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux" });
+		store.load();
+
+		const work = makeIsolatedProfile({ id: "work", label: "Work" });
+		store.upsertProfile(work);
+		expect(store.listProfiles().map(p => p.id)).toEqual(["default", "work"]);
+		expect(store.getProfile("work")?.label).toBe("Work");
+
+		// Protecting default ~/.gemini profile unless force: true
+		expect(() => store.removeProfile("default")).toThrow(/force: true/);
+
+		// Create isolated dirs and remove with deleteIsolatedDir
+		const dirs = store.ensureIsolatedDirs("work");
+		expect(fs.existsSync(dirs.appDataDir)).toBe(true);
+
+		expect(store.removeProfile("work", { deleteIsolatedDir: true })).toBe(true);
+		expect(store.getProfile("work")).toBeUndefined();
+		expect(fs.existsSync(dirs.profileRoot)).toBe(false);
+		expect(store.removeProfile("nonexistent")).toBe(false);
+	});
+
+	test("save() strips unknown secret properties, redacts emails, and rejects raw API keys in apiKeyEnvVar", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux" });
+		const config = store.load();
+
+		const dirtyProfile = {
+			...makeIsolatedProfile({
+				id: "client-a",
+				label: "Client A (alice@example.com) ya29.a0AfH6SMC1234567890abcdef1234567890",
+			}),
+			accessToken: "ya29.super-secret-oauth-token-value-1234567890",
+			email: "alice@example.com",
+		} as AccountProfile;
+
+		config.profiles.push(dirtyProfile);
+		store.save(config);
+
+		const diskText = fs.readFileSync(store.configPath, "utf8");
+		expect(diskText).not.toContain("alice@example.com");
+		expect(diskText).not.toContain("ya29.");
+		expect(diskText).not.toContain("accessToken");
+		expect(diskText).toContain("<redacted-email>");
+		expect(diskText).toContain("<redacted-oauth-token>");
+
+		// Reject raw API key mistakenly put into apiKeyEnvVar
+		expect(() =>
+			store.upsertProfile(
+				makeIsolatedProfile({
+					id: "bad-key",
+					kind: "gemini-api-key",
+					authMethod: "gemini-api-key",
+					billingClass: "metered",
+					apiKeyEnvVar: "AIzaSyD12345678901234567890123456789012",
+				}),
+			),
+		).toThrow(/apiKeyEnvVar/);
+	});
+
+	test("ensureIsolatedDirs creates 0700 dirs with zero symlinks and rejects traversal/symlinks", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux" });
+
+		const dirs = store.ensureIsolatedDirs("work_1");
+		for (const target of [dirs.profileRoot, dirs.geminiDir, dirs.appDataDir, dirs.configDir]) {
+			const stat = fs.lstatSync(target);
+			expect(stat.isDirectory()).toBe(true);
+			expect(stat.isSymbolicLink()).toBe(false);
+			expect(stat.mode & 0o777).toBe(0o700);
+		}
+
+		// Path traversal & invalid slugs rejected
+		expect(() => validateProfileId("../escape")).toThrow();
+		expect(() => store.ensureIsolatedDirs("../escape")).toThrow(/path separators|traversal/i);
+		expect(() => store.ensureIsolatedDirs("nested/slash")).toThrow();
+		expect(() => store.ensureIsolatedDirs(".hidden")).toThrow();
+
+		// Pre-planted symlink inside profiles dir must be rejected
+		const outsideDir = makeTempDir("omp-agy-outside-");
+		fs.symlinkSync(outsideDir, path.join(store.profilesDir, "symlinked"));
+		expect(() => store.ensureIsolatedDirs("symlinked")).toThrow(/symlink/i);
+
+		// Dangling symlink must also be rejected
+		fs.symlinkSync(path.join(outsideDir, "does-not-exist"), path.join(store.profilesDir, "dangling"));
+		expect(() => store.ensureIsolatedDirs("dangling")).toThrow(/symlink/i);
+	});
+
+	test("buildAgyRuntimeEnv handles default, isolated Linux, and gemini-api-key profiles properly", () => {
+		const rootDir = makeTempDir();
+		const parentEnv: Record<string, string | undefined> = {
+			HOME: "/home/real-user",
+			PATH: "/usr/bin",
+			GEMINI_API_KEY: "ambient-key-should-be-scrubbed",
+			GOOGLE_API_KEY: "ambient-google-key",
+			GOOGLE_APPLICATION_CREDENTIALS: "/tmp/adc.json",
+			GOOGLE_CLOUD_PROJECT: "ambient-proj",
+			GOOGLE_CLOUD_LOCATION: "us-central1",
+			AGY_ADC_AUTH: "1",
+			GNOME_KEYRING_CONTROL: "/run/user/1000/keyring",
+			XDG_CONFIG_HOME: "/home/real-user/.config",
+			XDG_DATA_HOME: "/home/real-user/.local/share",
+			XDG_CACHE_HOME: "/home/real-user/.cache",
+			XDG_STATE_HOME: "/home/real-user/.local/state",
+			MY_PAID_GEMINI_KEY: "test-env-api-key-value",
+		};
+		const store = new ProfileStore({ rootDir, platform: "linux", env: parentEnv });
+		const defProfile = store.load().profiles[0]!;
+
+		// Default profile preserves real HOME and native keyring, sets AGY_CLI_DISABLE_AUTO_UPDATE="true"
+		const defBuild = store.buildAgyRuntimeEnv(defProfile);
+		expect(defBuild.args).toEqual([]);
+		expect(defBuild.env.HOME).toBe("/home/real-user");
+		expect(defBuild.env.GNOME_KEYRING_CONTROL).toBe("/run/user/1000/keyring");
+		expect(defBuild.env.SSH_TTY).toBeUndefined();
+		expect(defBuild.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe(AGY_DISABLE_AUTO_UPDATE_ENV_VALUE);
+		expect(defBuild.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+
+		// Isolated profile keeps real HOME, passes --gemini-dir/--app-data-dir, scrubs keys, sets Linux SSH_TTY + DBUS
+		const isoProfile = makeIsolatedProfile({ id: "work" });
+		const isoBuild = store.buildAgyRuntimeEnv(isoProfile);
+		expect(isoBuild.env.HOME).toBe("/home/real-user");
+		expect(isoBuild.geminiDir).toBe(path.join(rootDir, "profiles", "work", ".gemini"));
+		expect(isoBuild.appDataDir).toBe(path.join(rootDir, "profiles", "work", ".gemini", "antigravity-cli"));
+		expect(isoBuild.args).toEqual(["--gemini-dir", isoBuild.geminiDir!, "--app-data-dir", isoBuild.appDataDir!]);
+		for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
+			expect(isoBuild.env[key]).toBeUndefined();
+		}
+		expect(isoBuild.env.SSH_TTY).toBe("omp-profile-work");
+		expect(isoBuild.env.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/nonexistent/omp-work");
+		expect(isoBuild.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+
+		// gemini-api-key profile maps profile.apiKeyEnvVar -> GEMINI_API_KEY without storing key on disk
+		const paygProfile = makeIsolatedProfile({
+			id: "gemini-payg",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			apiKeyEnvVar: "MY_PAID_GEMINI_KEY",
+		});
+		const paygBuild = store.buildAgyRuntimeEnv(paygProfile);
+		expect(paygBuild.env.GEMINI_API_KEY).toBe("test-env-api-key-value");
+		expect(paygBuild.env.GOOGLE_API_KEY).toBeUndefined();
+		expect(paygBuild.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+	});
+
+	test("buildUsageProbeEnv sets HOME=<profileRoot> for isolated profiles and scrubs API keys", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({
+			rootDir,
+			platform: "linux",
+			env: {
+				HOME: "/home/real-user",
+				GEMINI_API_KEY: "should-scrub",
+				GOOGLE_API_KEY: "should-scrub-too",
+			},
+		});
+
+		const isoProfile = makeIsolatedProfile({ id: "client-b" });
+		const probe = store.buildUsageProbeEnv(isoProfile);
+		expect(probe.args).toEqual([]);
+		expect(probe.env.HOME).toBe(path.join(rootDir, "profiles", "client-b"));
+		expect(probe.env.GEMINI_API_KEY).toBeUndefined();
+		expect(probe.env.GOOGLE_API_KEY).toBeUndefined();
+		expect(probe.env.SSH_TTY).toBe("omp-profile-client-b");
+		expect(probe.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+	});
+
+	test("checkMacOsKeychainSafety warns on darwin + isolated agy-acp and blocks unsafe login by default", async () => {
+		const rootDir = makeTempDir();
+		const darwinStore = new ProfileStore({ rootDir, platform: "darwin", env: { HOME: "/Users/dev" } });
+		darwinStore.load();
+
+		const isoOauth = darwinStore.upsertProfile(makeIsolatedProfile({ id: "work-mac" }));
+		const defaultProfile = darwinStore.getProfile("default")!;
+		const paygProfile = darwinStore.upsertProfile(
+			makeIsolatedProfile({
+				id: "payg-mac",
+				kind: "gemini-api-key",
+				authMethod: "gemini-api-key",
+				billingClass: "metered",
+				apiKeyEnvVar: "GEMINI_API_KEY",
+			}),
+		);
+
+		const isoSafety = darwinStore.checkMacOsKeychainSafety(isoOauth);
+		expect(isoSafety.safe).toBe(false);
+		expect(isoSafety.warning).toContain("1.5.16");
+		expect(isoSafety.warning).toContain("Keychain");
+		expect(isoSafety.recommendation).toContain("gemini-api-key");
+		expect(isoSafety.recommendation).toContain("agent-platform");
+
+		expect(darwinStore.checkMacOsKeychainSafety(defaultProfile).safe).toBe(true);
+		expect(darwinStore.checkMacOsKeychainSafety(paygProfile).safe).toBe(true);
+
+		let invoked = false;
+		const runner: AgyCommandRunner = {
+			async exec(): Promise<SubprocessResult> {
+				invoked = true;
+				return { exitCode: 0, stdout: "ok", stderr: "" };
+			},
+		};
+
+		// Refuses unsafe isolated OAuth login on macOS without explicit override
+		const blockedRes = await darwinStore.runOfficialLogin("work-mac", {
+			binaryPath: "/usr/local/bin/agy",
+			runner,
+		});
+		expect(blockedRes.ok).toBe(false);
+		expect(blockedRes.macOsSafety.safe).toBe(false);
+		expect(invoked).toBe(false);
+	});
+
+	test("runOfficialLogin invokes official `agy acp --login` via AgyCommandRunner and redacts output", async () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: "/home/dev" } });
+		store.load();
+		store.upsertProfile(makeIsolatedProfile({ id: "work" }));
+
+		const calls: Array<{ binaryPath: string; args: string[]; env: Record<string, string | undefined> }> = [];
+		const runner: AgyCommandRunner = {
+			async exec(binaryPath, args, options): Promise<SubprocessResult> {
+				calls.push({ binaryPath, args, env: options.env });
+				return {
+					exitCode: 0,
+					stdout: "Login complete Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload",
+					stderr: "",
+				};
+			},
+		};
+
+		const result = await store.runOfficialLogin("work", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.macOsSafety.safe).toBe(true);
+		expect(result.stdout).toContain("Bearer <redacted>");
+		expect(result.stdout).not.toContain("secretpayload");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.binaryPath).toBe("/usr/bin/agy");
+		expect(calls[0]?.args[0]).toBe("acp");
+		expect(calls[0]?.args[1]).toBe("--login");
+		expect(calls[0]?.args).toContain("--gemini-dir");
+		expect(calls[0]?.args).toContain("--app-data-dir");
+		expect(calls[0]?.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+		// Isolated dirs created before invoking agy
+		expect(fs.existsSync(path.join(rootDir, "profiles", "work", ".gemini", "antigravity-cli"))).toBe(true);
+	});
+
+	test("pruneIsolatedArtifacts removes logs older than 7d and dead-PID locks while keeping recent logs and live locks", () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock(1_800_000_000_000);
+		const store = new ProfileStore({ rootDir, platform: "linux", clock: fakeClock.clock });
+		const dirs = store.ensureIsolatedDirs("work");
+
+		const logDir = path.join(dirs.appDataDir, "log");
+		const presenceDir = path.join(dirs.appDataDir, "presence");
+		fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+		fs.mkdirSync(presenceDir, { recursive: true, mode: 0o700 });
+
+		const oldLog = path.join(logDir, "cli-old.log");
+		const freshLog = path.join(logDir, "cli-fresh.log");
+		fs.writeFileSync(oldLog, "old");
+		fs.writeFileSync(freshLog, "fresh");
+
+		const eightDaysAgoSec = (fakeClock.clock.now() - 8 * 86_400_000) / 1000;
+		const oneDayAgoSec = (fakeClock.clock.now() - 1 * 86_400_000) / 1000;
+		fs.utimesSync(oldLog, eightDaysAgoSec, eightDaysAgoSec);
+		fs.utimesSync(freshLog, oneDayAgoSec, oneDayAgoSec);
+
+		// Dead PID lock (999999999 is safely above Linux pid_max on standard systems)
+		const deadLock = path.join(presenceDir, "999999999.lock");
+		const liveLock = path.join(presenceDir, `${process.pid}.lock`);
+		fs.writeFileSync(deadLock, JSON.stringify({ pid: 999999999 }));
+		fs.writeFileSync(liveLock, `${process.pid}`);
+
+		const pruned = store.pruneIsolatedArtifacts("work");
+		expect(pruned.removedLogs).toBe(1);
+		expect(pruned.removedLocks).toBe(1);
+		expect(fs.existsSync(oldLog)).toBe(false);
+		expect(fs.existsSync(freshLog)).toBe(true);
+		expect(fs.existsSync(deadLock)).toBe(false);
+		expect(fs.existsSync(liveLock)).toBe(true);
+	});
+});
