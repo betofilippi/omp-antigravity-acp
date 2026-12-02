@@ -134,6 +134,8 @@ export interface AgyCommandDeps {
 	hostPool: CommandHostPoolLike;
 	getStepDisplay: () => StepDisplayMode;
 	setStepDisplay: (mode: StepDisplayMode) => void;
+	getSilenceWarningMs?: () => number;
+	setSilenceWarningMs?: (ms: number) => void;
 	getSessionId?: (ctx: OmpCommandContext) => string;
 	onStatusChanged?: (ctx: OmpCommandContext) => void;
 	env?: Record<string, string | undefined>;
@@ -165,6 +167,7 @@ const SUBCOMMANDS: ReadonlyArray<{ name: string; description: string }> = [
 	{ name: "quota", description: "Fetch on-demand Gemini & 3P quota buckets (`--refresh`)" },
 	{ name: "routing", description: "Inspect routing rules or `--bind-workspace <profileId>`" },
 	{ name: "steps", description: "Set native ACP step display (`inline|cards|off`)" },
+	{ name: "silence", description: "Set quiet-turn warning interval in minutes (`<min>|off`)" },
 	{ name: "help", description: "Show `/agy` command reference" },
 ];
 
@@ -347,6 +350,14 @@ export function getAgyCommandCompletions(
 		return matches.length > 0 ? matches : null;
 	}
 
+	if (sub === "silence") {
+		const choices = ["off", "10", "20", "30", "60"];
+		const matches = choices
+			.filter(c => c.startsWith(argNeedle))
+			.map(c => ({ value: `silence ${c}`, label: c === "off" ? "off (disable)" : `${c}m` }));
+		return matches.length > 0 ? matches : null;
+	}
+
 	if (sub === "routing") {
 		if ("--bind-workspace".startsWith(argNeedle)) {
 			return [{ value: "routing --bind-workspace ", label: "--bind-workspace <profileId>" }];
@@ -464,6 +475,9 @@ export async function executeAgyCommand(
 			break;
 		case "steps":
 			result = handleSteps(rest, deps);
+			break;
+		case "silence":
+			result = handleSilence(rest, deps);
 			break;
 		case "help":
 		case "-h":
@@ -1287,6 +1301,50 @@ function handleSteps(args: readonly string[], deps: AgyCommandDeps): AgyCommandR
 	};
 }
 
+function handleSilence(args: readonly string[], deps: AgyCommandDeps): AgyCommandResult {
+	const raw = args[0]?.trim().toLowerCase();
+	const currentMs = deps.getSilenceWarningMs?.() ?? deps.profileStore.load().silenceWarningMs ?? 600_000;
+
+	if (!raw) {
+		const formatted = currentMs <= 0 ? "off" : `${Math.max(1, Math.round(currentMs / 60_000))}m`;
+		return {
+			ok: true,
+			level: "info",
+			text: `Current quiet-turn warning interval: ${formatted}. Usage: /agy silence <minutes|off>`,
+		};
+	}
+
+	let nextMs: number;
+	if (raw === "off" || raw === "0" || raw === "0m" || raw === "disable" || raw === "none") {
+		nextMs = 0;
+	} else {
+		const match = /^(\d+(?:\.\d+)?)m?$/.exec(raw);
+		const minutes = match?.[1] ? Number(match[1]) : Number.NaN;
+		if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1_440) {
+			return {
+				ok: false,
+				level: "error",
+				text: `Invalid silence interval "${raw}". Expected "off" or minutes between 1 and 1440 (e.g. 10, 30, off).`,
+			};
+		}
+		nextMs = Math.round(minutes * 60_000);
+	}
+
+	const config = deps.profileStore.load();
+	config.silenceWarningMs = nextMs;
+	deps.profileStore.save(config);
+	deps.setSilenceWarningMs?.(nextMs);
+
+	return {
+		ok: true,
+		level: "info",
+		text:
+			nextMs <= 0
+				? "Disabled quiet-turn silence warnings (silenceWarningMs=0)."
+				: `Set quiet-turn silence warning interval to ${Math.round(nextMs / 60_000)}m (applies to new turns).`,
+	};
+}
+
 function renderHelpText(): string {
 	return [
 		"Antigravity ACP commands (/agy, /antigravity):",
@@ -1299,6 +1357,7 @@ function renderHelpText(): string {
 		"  /agy quota [--refresh] [profileId]           On-demand Gemini & 3P quota buckets",
 		"  /agy routing [--bind-workspace <profileId>]  Inspect rules or bind current cwd",
 		"  /agy steps <inline|cards|off>                Toggle native ACP step traces",
+		"  /agy silence <minutes|off>                   Configure quiet-turn warning interval",
 		"  /agy help                                    Show this help message",
 	].join("\n");
 }

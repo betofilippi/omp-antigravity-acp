@@ -1580,4 +1580,40 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 
 		expect(formatStatusBadge({ profileId: "default", testModelTag: true })).toBe("[🧪 default]");
 	});
+
+	test("/antigravity silence configures and persists silenceWarningMs (minutes or off)", async () => {
+		const rootDir = makeTempDir("omp-agy-silence-cmd-");
+		const { runner } = createFakeRunner();
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const ui = createMockUiContext({ sessionId: "sess-silence" });
+		const cmd = harness.commands.get("antigravity")!;
+
+		// Default is 10m
+		await cmd.handler("silence", ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain("10m");
+
+		// Set to 30m -> persisted to profiles.json and live engine updated
+		await cmd.handler("silence 30", ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain("30m");
+		expect(instance.profileStore.load().silenceWarningMs).toBe(1_800_000);
+
+		// Disable with "off"
+		await cmd.handler("silence off", ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain("Disabled");
+		expect(instance.profileStore.load().silenceWarningMs).toBe(0);
+
+		// Invalid value rejected cleanly
+		await cmd.handler("silence invalid", ui.ctx);
+		expect(ui.notifications.at(-1)?.type).toBe("error");
+		await instance.shutdown();
+	});
 });

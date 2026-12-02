@@ -117,6 +117,10 @@ const POTENTIAL_DECEPTIVE_PREFIXES: readonly string[] = [
 	"your account",
 ];
 
+const BACKGROUND_DELEGATION_TOOL_RE =
+	/\b(?:invoke_subagent|subagent|swarm|run_workflow|schedule|manage_task|background)\b/i;
+const BACKGROUND_SILENCE_MULTIPLIER = 3;
+
 // ============================================================================
 // Structural Dependency Interfaces (Satisfied by Real Core Classes & Test Stubs)
 // ============================================================================
@@ -239,6 +243,7 @@ class ParkPausableTimer {
 
 	#pauseDepth = 0;
 	#accumulatedSilenceMs = 0;
+	#totalSilenceMs = 0;
 	#accumulatedInactivityMs = 0;
 	#lastResumedAtMs: number;
 	#warningTimer: Timer | undefined;
@@ -268,6 +273,7 @@ class ParkPausableTimer {
 	touch(): void {
 		if (this.#disposed) return;
 		this.#accumulatedSilenceMs = 0;
+		this.#totalSilenceMs = 0;
 		this.#accumulatedInactivityMs = 0;
 		this.#lastResumedAtMs = this.#clock.now();
 		if (this.#pauseDepth === 0) {
@@ -321,12 +327,14 @@ class ParkPausableTimer {
 			this.#warningTimer = setTimeout(() => {
 				this.#warningTimer = undefined;
 				if (this.#disposed || this.#pauseDepth > 0) return;
-				const elapsed = this.#accumulatedSilenceMs + Math.max(0, this.#clock.now() - this.#lastResumedAtMs);
+				const sliceElapsed = this.#accumulatedSilenceMs + Math.max(0, this.#clock.now() - this.#lastResumedAtMs);
+				this.#totalSilenceMs += sliceElapsed;
 				this.#accumulatedSilenceMs = 0;
 				this.#lastResumedAtMs = this.#clock.now();
-				this.#onSilenceWarning(elapsed);
+				this.#onSilenceWarning(this.#totalSilenceMs);
 				this.#schedule();
 			}, remaining);
+			this.#warningTimer.unref?.();
 		}
 
 		if (this.#inactivityTimeoutMs > 0) {
@@ -337,6 +345,7 @@ class ParkPausableTimer {
 				const elapsed = this.#accumulatedInactivityMs + Math.max(0, this.#clock.now() - this.#lastResumedAtMs);
 				this.#onInactivityTimeout(elapsed);
 			}, remaining);
+			this.#inactivityTimer.unref?.();
 		}
 	}
 }
@@ -398,6 +407,10 @@ interface ActiveTurnState {
 	/** Monotonic set of started toolCallIds (native, MCP, permission). Never decremented. */
 	startedToolIds: Set<string>;
 	nativeTools: Map<string, NativeToolRecord>;
+	/** True when this turn launched a background subagent/workflow/task whose child updates are not streamed on parent ACP. */
+	hasBackgroundDelegation: boolean;
+	/** Count of silence-warning intervals already seen while waiting on background delegation. */
+	backgroundSilenceTicks: number;
 
 	/** Active OMP step's writer (`null` while parked awaiting toolResult re-entry). */
 	writer: StepWriter | null;
@@ -608,6 +621,12 @@ function formatDurationMinutes(ms: number): string {
 	return `${mins}m`;
 }
 
+function isBackgroundDelegationTool(title?: string, toolKind?: string): boolean {
+	if (title && BACKGROUND_DELEGATION_TOOL_RE.test(title)) return true;
+	if (toolKind && BACKGROUND_DELEGATION_TOOL_RE.test(toolKind)) return true;
+	return false;
+}
+
 function isFatalSessionOpenError(classified: ClassifiedError): boolean {
 	return (
 		classified.kind === "tos_violation" ||
@@ -649,7 +668,7 @@ export class AntigravityEngine {
 	readonly #mcpBridgeFactory: (options: McpBridgeOptions) => EngineMcpBridge;
 	readonly #logger: BridgeLogger | undefined;
 	readonly #clock: Clock;
-	readonly #silenceWarningMs: number;
+	#silenceWarningMs: number;
 	readonly #inactivityTimeoutMin: number;
 	#stepDisplay: StepDisplayMode;
 	readonly #onPermissionRequest: AntigravityEngineOptions["onPermissionRequest"];
@@ -707,6 +726,14 @@ export class AntigravityEngine {
 
 	setStepDisplay(mode: StepDisplayMode): void {
 		this.#stepDisplay = mode;
+	}
+
+	getSilenceWarningMs(): number {
+		return this.#silenceWarningMs;
+	}
+
+	setSilenceWarningMs(ms: number): void {
+		this.#silenceWarningMs = Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : 0;
 	}
 
 	streamSimple(
@@ -1945,6 +1972,45 @@ export class AntigravityEngine {
 				inactivityTimeoutMs: this.#inactivityTimeoutMin > 0 ? this.#inactivityTimeoutMin * 60_000 : 0,
 				clock: this.#clock,
 				onSilenceWarning: elapsedMs => {
+					const activeNative = this.#getActiveNativeToolTitles(state);
+					if (activeNative.length > 0) {
+						// A native tool (e.g. long run_command/build) is actively running; do not spam false quiet warnings.
+						this.#logger?.debug("Suppressing silence warning while native tool(s) remain in flight", {
+							sessionId: params.sessionKey,
+							profileId: params.route.profile.id,
+							elapsedMs,
+							activeNativeTools: activeNative,
+						});
+						return;
+					}
+
+					if (state.hasBackgroundDelegation) {
+						state.backgroundSilenceTicks += 1;
+						// Background subagents/workflows do not emit parent ACP updates; relax cadence 3x and explain context.
+						if (state.backgroundSilenceTicks % BACKGROUND_SILENCE_MULTIPLIER !== 0) {
+							this.#logger?.debug("Deferring silence warning while background subagent/task runs", {
+								sessionId: params.sessionKey,
+								profileId: params.route.profile.id,
+								elapsedMs,
+								tick: state.backgroundSilenceTicks,
+							});
+							return;
+						}
+						const msg = `Antigravity background subagent/task running for ${formatDurationMinutes(elapsedMs)} without parent stream updates (still active; cancel/abort to stop).`;
+						this.#logger?.info(msg, {
+							sessionId: params.sessionKey,
+							profileId: params.route.profile.id,
+							elapsedMs,
+						});
+						this.#onNotice?.("info", msg, {
+							sessionId: params.sessionKey,
+							profileId: params.route.profile.id,
+							elapsedMs,
+							backgroundDelegation: true,
+						});
+						return;
+					}
+
 					const msg = `Antigravity turn has been quiet for ${formatDurationMinutes(elapsedMs)} (still running; cancel/abort to stop).`;
 					this.#logger?.warn(msg, {
 						sessionId: params.sessionKey,
@@ -1963,6 +2029,8 @@ export class AntigravityEngine {
 			}),
 			startedToolIds: new Set<string>(),
 			nativeTools: new Map<string, NativeToolRecord>(),
+			hasBackgroundDelegation: false,
+			backgroundSilenceTicks: 0,
 			writer: params.writer,
 			stepGate: Promise.withResolvers<"parked" | "settled">(),
 			pendingMcpCalls: new Map<string, ParkedToolCall>(),
@@ -1983,10 +2051,14 @@ export class AntigravityEngine {
 			onSessionUpdate: update => {
 				if (state.settled || state.aborted) return;
 				state.timer.touch();
+				state.backgroundSilenceTicks = 0;
 
 				// Track monotonic started tools immediately even if parked!
 				if (update.kind === "tool_call" || update.kind === "tool_call_update") {
 					state.startedToolIds.add(update.toolCallId);
+					if (isBackgroundDelegationTool(update.title, update.kind === "tool_call" ? update.toolKind : undefined)) {
+						state.hasBackgroundDelegation = true;
+					}
 				}
 
 				if (state.writer === null) {
@@ -2364,6 +2436,16 @@ export class AntigravityEngine {
 				writer.nativeToolStep(rec);
 			}
 		}
+	}
+
+	#getActiveNativeToolTitles(state: ActiveTurnState): string[] {
+		const active: string[] = [];
+		for (const rec of state.nativeTools.values()) {
+			if (!rec.emitted && !isTerminalNativeToolStatus(rec.status)) {
+				active.push(rec.title);
+			}
+		}
+		return active;
 	}
 
 	#persistSessionBindingSync(state: ActiveTurnState): void {

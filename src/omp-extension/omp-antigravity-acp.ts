@@ -699,6 +699,7 @@ export function createAntigravityExtension(
 
 	const initialConfig = profileStore.load();
 	let stepDisplay: StepDisplayMode = initialConfig.stepDisplay ?? "inline";
+	let silenceWarningMs: number = initialConfig.silenceWarningMs ?? 600_000;
 	const interceptCompaction = options.interceptCompaction ?? initialConfig.interceptCompaction === true;
 
 	const policyAdapters: RouterPolicyAdapter[] = [...(options.policyAdapters ?? [])];
@@ -938,6 +939,12 @@ export function createAntigravityExtension(
 		const maybeMutable = engine as AntigravityEngineLike & { setStepDisplay?: (m: StepDisplayMode) => void };
 		maybeMutable.setStepDisplay?.(mode);
 	};
+	const getSilenceWarningMs = (): number => silenceWarningMs;
+	const setSilenceWarningMs = (ms: number): void => {
+		silenceWarningMs = Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : 0;
+		const maybeMutable = engine as AntigravityEngineLike & { setSilenceWarningMs?: (v: number) => void };
+		maybeMutable.setSilenceWarningMs?.(silenceWarningMs);
+	};
 
 	const shutdown = async (): Promise<void> => {
 		sessionStore.flushSync();
@@ -1060,6 +1067,8 @@ export function createAntigravityExtension(
 			hostPool,
 			getStepDisplay,
 			setStepDisplay,
+			getSilenceWarningMs,
+			setSilenceWarningMs,
 			onStatusChanged: ctx => updateStatusBar(ctx),
 			env,
 			nowMs: options.clock ? () => options.clock!.now() : undefined,

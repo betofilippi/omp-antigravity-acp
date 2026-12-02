@@ -1793,4 +1793,125 @@ describe("AntigravityEngine", () => {
 		expect(msg.content).toEqual([{ type: "text", text: "no-profile-store-ok" }]);
 		await engine.shutdown();
 	});
+
+	test("suppresses silence warnings during in-flight native tools, relaxes 3x during background subagents, and reports cumulative elapsed silence", async () => {
+		const notices: Array<{ level: string; message: string; elapsedMs?: number }> = [];
+		let nowMs = 1_765_000_000_000;
+		const harness = createHarness({
+			clock: { now: () => nowMs },
+			silenceWarningMs: 30,
+			inactivityTimeoutMin: 0,
+			onNotice: (level, message, meta) => {
+				notices.push({
+					level,
+					message,
+					elapsedMs: typeof meta?.elapsedMs === "number" ? meta.elapsedMs : undefined,
+				});
+			},
+			onPrompt: async ctx => {
+				// 1. In-flight native tool (`run_command`, status: "in_progress") MUST suppress false quiet warnings.
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "native-cmd-1",
+					title: "run_command",
+					toolKind: "bash",
+					status: "in_progress",
+				});
+				nowMs += 600_000;
+				await Bun.sleep(75);
+				expect(notices.length).toBe(0);
+
+				// Finish native command, then launch background subagent (`invoke_subagent`).
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "native-cmd-1",
+					status: "completed",
+					output: "ok",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "sub-1",
+					title: "invoke_subagent",
+					status: "completed",
+				});
+
+				// 2. Background subagent silence: ticks 1 & 2 deferred; tick 3 emits contextual `info` notice with cumulative elapsedMs!
+				nowMs += 600_000;
+				await Bun.sleep(38);
+				nowMs += 600_000;
+				await Bun.sleep(38);
+				nowMs += 600_000;
+				await Bun.sleep(45);
+
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "Subagent work finished.",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const msg = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "Run long subagent task" }] },
+				{ sessionId: "bg-silence-sess", cwd: "/repo" },
+			)
+			.result();
+
+		expect(msg.stopReason).toBe("stop");
+		expect(notices.length).toBeGreaterThanOrEqual(1);
+		expect(notices[0]?.level).toBe("info");
+		expect(notices[0]?.message).toContain("background subagent/task");
+		expect(notices[0]?.elapsedMs).toBeGreaterThanOrEqual(1_800_000);
+		await harness.engine.shutdown();
+	});
+
+	test("reports strictly increasing cumulative elapsed silence across repeated quiet ticks", async () => {
+		const elapsedList: number[] = [];
+		const messages: string[] = [];
+		let nowMs = 1_765_000_000_000;
+		const harness = createHarness({
+			clock: { now: () => nowMs },
+			silenceWarningMs: 25,
+			inactivityTimeoutMin: 0,
+			onNotice: (level, message, meta) => {
+				if (level === "warning") {
+					messages.push(message);
+					if (typeof meta?.elapsedMs === "number") elapsedList.push(meta.elapsedMs);
+				}
+			},
+			onPrompt: async ctx => {
+				nowMs += 600_000;
+				await Bun.sleep(35);
+				nowMs += 600_000;
+				await Bun.sleep(35);
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "Done.",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "Wait quietly" }] },
+				{ sessionId: "cum-silence-sess", cwd: "/repo" },
+			)
+			.result();
+
+		expect(elapsedList.length).toBeGreaterThanOrEqual(2);
+		expect(elapsedList[0]).toBeGreaterThanOrEqual(600_000);
+		expect(elapsedList[1]!).toBeGreaterThan(elapsedList[0]!);
+		expect(messages[0]).toContain("10m");
+		expect(messages[1]).toContain("20m");
+		await harness.engine.shutdown();
+	});
 });
