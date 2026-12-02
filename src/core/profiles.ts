@@ -42,8 +42,11 @@ import type {
 // ============================================================================
 
 const DEFAULT_PROFILE_ID = "default";
+const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
 const DEFAULT_MAX_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_LOGIN_TIMEOUT_MS = 120_000;
+const DEFAULT_LOGIN_TIMEOUT_MS = 300_000;
+const AUTH_URL_RE = /https:\/\/[^\s"'<>]+/i;
+const AUTH_CODE_PROMPT_RE = /paste the authorization code|press enter|enter.*authorization code/i;
 const SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SAFE_ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
@@ -114,6 +117,11 @@ export interface PruneArtifactsResult {
 	removedLocks: number;
 }
 
+export interface OfficialLoginCodePrompt {
+	authUrl?: string;
+	promptText: string;
+}
+
 export interface OfficialLoginOptions {
 	binaryPath: string;
 	runner?: AgyCommandRunner;
@@ -122,6 +130,11 @@ export interface OfficialLoginOptions {
 	allowUnsafeMacOsIsolated?: boolean;
 	/** Optional live callback invoked with redacted stdout/stderr chunks during default Bun login. */
 	onOutput?: (chunk: string) => void;
+	/**
+	 * Optional interactive callback invoked when `agy acp --login` prints its OAuth
+	 * URL and requests the pasted authorization code / callback URL on stdin.
+	 */
+	promptForCode?: (prompt: OfficialLoginCodePrompt) => Promise<string | undefined>;
 }
 
 export interface OfficialLoginResult {
@@ -129,6 +142,7 @@ export interface OfficialLoginResult {
 	exitCode: number;
 	stdout: string;
 	stderr: string;
+	authUrl?: string;
 	macOsSafety: MacOsKeychainSafetyReport;
 }
 
@@ -138,6 +152,7 @@ interface BunSubprocessExecOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	onOutput?: (chunk: string) => void;
+	promptForCode?: (prompt: OfficialLoginCodePrompt) => Promise<string | undefined>;
 }
 
 async function readStreamWithCallback(
@@ -208,10 +223,11 @@ async function execBunSubprocess(
 		}
 	}
 
+	const interactive = typeof options.promptForCode === "function";
 	const proc = Bun.spawn([binaryPath, ...args], {
 		cwd: options.cwd,
 		env: cleanEnv,
-		stdin: "ignore",
+		stdin: interactive ? "pipe" : "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -220,6 +236,65 @@ async function execBunSubprocess(
 	let aborted = false;
 	let timer: Timer | undefined;
 	let killTimer: Timer | undefined;
+	let stdinClosed = !interactive;
+	let promptTriggered = false;
+	let combinedOutput = "";
+	let detectedAuthUrl: string | undefined;
+
+	const closeStdinSafely = (): void => {
+		if (stdinClosed) return;
+		stdinClosed = true;
+		try {
+			const sink = proc.stdin;
+			if (sink && typeof sink !== "number") {
+				sink.end();
+			}
+		} catch {
+			// Ignore broken pipe / already exited.
+		}
+	};
+
+	const maybeTriggerCodePrompt = (chunk: string): void => {
+		if (!interactive || !options.promptForCode) return;
+		combinedOutput += chunk;
+		if (!detectedAuthUrl) {
+			const urlMatch = combinedOutput.match(AUTH_URL_RE);
+			if (urlMatch?.[0]) {
+				detectedAuthUrl = urlMatch[0];
+			}
+		}
+		if (promptTriggered) return;
+		if (!AUTH_CODE_PROMPT_RE.test(combinedOutput)) return;
+
+		promptTriggered = true;
+		const promptFn = options.promptForCode;
+		const snapshotPrompt = combinedOutput;
+		const snapshotUrl = detectedAuthUrl;
+		void Promise.resolve()
+			.then(() => promptFn({ authUrl: snapshotUrl, promptText: snapshotPrompt }))
+			.then(code => {
+				if (aborted || timedOut || stdinClosed) return;
+				const trimmed = typeof code === "string" ? code.trim() : "";
+				const sink = proc.stdin;
+				if (trimmed.length > 0 && sink && typeof sink !== "number") {
+					try {
+						sink.write(`${trimmed}\n`);
+						sink.flush();
+					} catch {
+						// Process may have exited early.
+					}
+				}
+				closeStdinSafely();
+			})
+			.catch(() => {
+				closeStdinSafely();
+			});
+	};
+
+	const handleChunk = (chunk: string): void => {
+		maybeTriggerCodePrompt(chunk);
+		options.onOutput?.(chunk);
+	};
 
 	const killProc = (): void => {
 		try {
@@ -262,8 +337,8 @@ async function execBunSubprocess(
 
 	try {
 		const [stdout, stderr, exitCode] = await Promise.all([
-			readStreamWithCallback(proc.stdout, options.onOutput),
-			readStreamWithCallback(proc.stderr, options.onOutput),
+			readStreamWithCallback(proc.stdout, interactive || options.onOutput ? handleChunk : undefined),
+			readStreamWithCallback(proc.stderr, interactive || options.onOutput ? handleChunk : undefined),
 			proc.exited,
 		]);
 
@@ -285,6 +360,7 @@ async function execBunSubprocess(
 		}
 		return { exitCode, stdout, stderr };
 	} finally {
+		closeStdinSafely();
 		if (timer !== undefined) clearTimeout(timer);
 		if (killTimer !== undefined) clearTimeout(killTimer);
 		options.signal?.removeEventListener("abort", onAbort);
@@ -535,9 +611,11 @@ export class ProfileStore {
 
 			profileHome = path.join(this.#profilesDir, sanitizedId);
 			geminiDir = path.join(profileHome, ".gemini");
-			appDataDir = path.join(geminiDir, "antigravity-cli");
+			appDataDir = path.join(geminiDir, AGY_APP_DATA_DIR_NAME);
 
-			args.push("--gemini-dir", geminiDir, "--app-data-dir", appDataDir);
+			// agy >= 1.5.22 requires --app-data-dir to be a relative subdirectory
+			// name resolved inside --gemini-dir ("must not be absolute").
+			args.push("--gemini-dir", geminiDir, "--app-data-dir", AGY_APP_DATA_DIR_NAME);
 
 			for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
 				delete env[key];
@@ -804,13 +882,19 @@ export class ProfileStore {
 					timeoutMs,
 					signal: options.signal,
 					onOutput: safeOnOutput,
+					promptForCode: options.promptForCode,
 				});
+
+		const redactedStdout = redactSecrets(res.stdout);
+		const redactedStderr = redactSecrets(res.stderr);
+		const authUrlMatch = `${redactedStdout}\n${redactedStderr}`.match(AUTH_URL_RE);
 
 		return {
 			ok: res.exitCode === 0,
 			exitCode: res.exitCode,
-			stdout: redactSecrets(res.stdout),
-			stderr: redactSecrets(res.stderr),
+			stdout: redactedStdout,
+			stderr: redactedStderr,
+			authUrl: authUrlMatch?.[0],
 			macOsSafety,
 		};
 	}

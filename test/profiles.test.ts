@@ -210,7 +210,8 @@ describe("ProfileStore", () => {
 		expect(isoBuild.env.HOME).toBe("/home/real-user");
 		expect(isoBuild.geminiDir).toBe(path.join(rootDir, "profiles", "work", ".gemini"));
 		expect(isoBuild.appDataDir).toBe(path.join(rootDir, "profiles", "work", ".gemini", "antigravity-cli"));
-		expect(isoBuild.args).toEqual(["--gemini-dir", isoBuild.geminiDir!, "--app-data-dir", isoBuild.appDataDir!]);
+		// agy >= 1.5.22 requires --app-data-dir to be relative ("antigravity-cli") under --gemini-dir
+		expect(isoBuild.args).toEqual(["--gemini-dir", isoBuild.geminiDir!, "--app-data-dir", "antigravity-cli"]);
 		for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
 			expect(isoBuild.env[key]).toBeUndefined();
 		}
@@ -537,5 +538,59 @@ process.stdout.write("Login complete\\n");
 		expect(combinedStreamed).toContain("https://accounts.google.com/device?code=LIVE-1234");
 		expect(combinedStreamed).toContain("Bearer <redacted>");
 		expect(combinedStreamed).not.toContain("supersecrettokenvalue");
+	});
+
+	test("runOfficialLogin pipes interactive OAuth authorization code via stdin (and exits cleanly on cancel)", async () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: rootDir, PATH: process.env.PATH } });
+		store.load();
+		store.upsertProfile(makeIsolatedProfile({ id: "oauth-interactive" }));
+
+		const fakeLoginBin = path.join(rootDir, "fake-agy-oauth-stdin");
+		const script = `#!/usr/bin/env bun
+process.stdout.write("Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz\\n\\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\\n");
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let buf = "";
+while (true) {
+	const { done, value } = await reader.read();
+	if (done) break;
+	buf += decoder.decode(value, { stream: true });
+	if (buf.includes("\\n")) break;
+}
+const code = buf.trim();
+if (code === "4/0A_VALID_AUTH_CODE") {
+	process.stdout.write("Successfully logged in.\\n");
+	process.exit(0);
+}
+process.stderr.write("login cancelled: no authorization code was entered\\n");
+process.exit(1);
+`;
+		fs.writeFileSync(fakeLoginBin, script, { encoding: "utf8", mode: 0o755 });
+		fs.chmodSync(fakeLoginBin, 0o755);
+
+		let receivedUrl: string | undefined;
+		const okRes = await store.runOfficialLogin("oauth-interactive", {
+			binaryPath: fakeLoginBin,
+			timeoutMs: 5_000,
+			promptForCode: async prompt => {
+				receivedUrl = prompt.authUrl;
+				return "4/0A_VALID_AUTH_CODE";
+			},
+		});
+		expect(okRes.ok).toBe(true);
+		expect(okRes.exitCode).toBe(0);
+		expect(receivedUrl).toBe("https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz");
+		expect(okRes.authUrl).toBe("https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz");
+
+		// Cancelled prompt closes stdin cleanly without hanging
+		const cancelRes = await store.runOfficialLogin("oauth-interactive", {
+			binaryPath: fakeLoginBin,
+			timeoutMs: 5_000,
+			promptForCode: async () => undefined,
+		});
+		expect(cancelRes.ok).toBe(false);
+		expect(cancelRes.exitCode).toBe(1);
+		expect(cancelRes.stderr).toContain("login cancelled");
 	});
 });

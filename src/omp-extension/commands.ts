@@ -39,6 +39,7 @@ export interface CommandLoginResult {
 	message?: string;
 	stderr?: string;
 	stdout?: string;
+	authUrl?: string;
 	exitCode?: number;
 }
 
@@ -50,6 +51,7 @@ export interface CommandProfileStoreLike {
 	upsertProfile(profile: AccountProfile): AccountProfile | void;
 	removeProfile(id: string, options?: { force?: boolean; deleteIsolatedDir?: boolean }): boolean | void;
 	checkMacOsKeychainSafety(profile: AccountProfile): CommandMacOsSafetyCheck;
+	buildAgyRuntimeEnv?(profile: AccountProfile): { args: string[]; env: Record<string, string | undefined> };
 	runOfficialLogin(
 		profileId: string,
 		options: {
@@ -59,6 +61,7 @@ export interface CommandProfileStoreLike {
 			signal?: AbortSignal;
 			allowUnsafeMacOsIsolated?: boolean;
 			onOutput?: (chunk: string) => void;
+			promptForCode?: (prompt: { authUrl?: string; promptText: string }) => Promise<string | undefined>;
 		},
 	): Promise<CommandLoginResult>;
 }
@@ -353,7 +356,16 @@ export function getAgyCommandCompletions(
 	return null;
 }
 
-/** Register `/agy` and (when non-colliding) `/antigravity` alias on OMP. */
+/**
+ * Register Antigravity slash commands on OMP.
+ *
+ * - When `providerId === "antigravity"` (primary/replaced mode), registers `/agy`
+ *   plus `/antigravity` as a non-colliding alias.
+ * - When `providerId !== "antigravity"` (side-by-side mode, e.g. `antigravity-native`),
+ *   registers `/antigravity` as primary and skips `/agy` unless explicitly opted in
+ *   via `OMP_ANTIGRAVITY_REGISTER_AGY_ALIAS=1`, avoiding any conflict with a legacy
+ *   `/agy` bridge loaded alongside this extension.
+ */
 export function registerAgyCommands(
 	pi: OmpExtensionApi,
 	deps: AgyCommandDeps,
@@ -368,13 +380,9 @@ export function registerAgyCommands(
 		return getAgyCommandCompletions(prefix, ids);
 	};
 
-	const registeredNames: string[] = [];
-	pi.registerCommand("agy", {
-		description,
-		getArgumentCompletions,
-		handler,
-	});
-	registeredNames.push("agy");
+	const envMap = deps.env ?? process.env;
+	const sideBySideMode = deps.providerId !== "antigravity";
+	const wantAgyAlias = !sideBySideMode || envMap.OMP_ANTIGRAVITY_REGISTER_AGY_ALIAS === "1";
 
 	let existingNames = new Set<string>();
 	try {
@@ -386,17 +394,33 @@ export function registerAgyCommands(
 		// `ExtensionRuntimeNotInitializedError` during extension loading in OMP 19.4.1+.
 		// Fall through and let the try/catch around `registerCommand` handle collisions.
 	}
-	if (!existingNames.has("antigravity")) {
+
+	const registeredNames: string[] = [];
+	const registerSafe = (name: string, cmdDesc: string, allowThrowOnPrimary: boolean): void => {
+		if (existingNames.has(name)) return;
 		try {
-			pi.registerCommand("antigravity", {
-				description: `${description} (alias for /agy)`,
+			pi.registerCommand(name, {
+				description: cmdDesc,
 				getArgumentCompletions,
 				handler,
 			});
-			registeredNames.push("antigravity");
-		} catch {
-			// Skip alias cleanly if the host already reserved `/antigravity`.
+			registeredNames.push(name);
+			existingNames.add(name);
+		} catch (error) {
+			if (allowThrowOnPrimary) {
+				throw error;
+			}
 		}
+	};
+
+	if (sideBySideMode) {
+		registerSafe("antigravity", description, false);
+		if (wantAgyAlias) {
+			registerSafe("agy", `${description} (alias for /antigravity)`, false);
+		}
+	} else {
+		registerSafe("agy", description, true);
+		registerSafe("antigravity", `${description} (alias for /agy)`, false);
 	}
 
 	return { registeredNames };
@@ -799,6 +823,27 @@ async function handleLogin(
 		}
 	};
 
+	const promptForCode = async (prompt: { authUrl?: string; promptText: string }): Promise<string | undefined> => {
+		flushPendingOutput();
+		if (prompt.authUrl) {
+			ctx.ui.notify(
+				`Open this Google OAuth link in your browser for profile "${profile.id}":\n${prompt.authUrl}`,
+				"info",
+			);
+		}
+		if (!ctx.ui.input) {
+			ctx.ui.notify(
+				`Interactive code input is unavailable in headless mode. Run \`agy acp --login\` interactively in a terminal for profile "${profile.id}".`,
+				"warning",
+			);
+			return undefined;
+		}
+		return await ctx.ui.input(
+			`Google login (${profile.id}) — paste the authorization code or callback URL`,
+			"4/0A... or https://antigravity.google/oauth-callback?code=...",
+		);
+	};
+
 	let loginRes: CommandLoginResult;
 	try {
 		loginRes = await deps.profileStore.runOfficialLogin(profile.id, {
@@ -806,6 +851,7 @@ async function handleLogin(
 			runner: deps.runner,
 			allowUnsafeMacOsIsolated: allowUnsafeMacOs,
 			onOutput,
+			promptForCode,
 		});
 	} finally {
 		if (flushTimer !== undefined) {
@@ -833,6 +879,26 @@ async function handleLogin(
 	notes.push(
 		`Authenticated Antigravity profile "${profile.id}" (${storage}, ${authMethod}) via official \`agy acp --login\`.`,
 	);
+
+	if (profile.billingClass === "subscription") {
+		try {
+			const snap = await deps.usageService.fetchProfileQuota(profile, { force: true });
+			if (snap) {
+				deps.accountRouter.healFromQuota?.(snap);
+				const g5 = snap.buckets["gemini-5h"];
+				const gw = snap.buckets["gemini-weekly"];
+				const summaryParts: string[] = [];
+				if (g5) summaryParts.push(`Gemini 5h: ${Math.round(g5.remainingFraction * 100)}%`);
+				if (gw) summaryParts.push(`Weekly: ${Math.round(gw.remainingFraction * 100)}%`);
+				if (summaryParts.length > 0) {
+					notes.push(`Verified live quota (${summaryParts.join(", ")}).`);
+				}
+			}
+		} catch {
+			// Quota check is informational; login already succeeded.
+		}
+	}
+
 	return {
 		ok: true,
 		level: safety.safe ? "info" : "warning",

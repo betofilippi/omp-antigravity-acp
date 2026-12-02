@@ -352,9 +352,10 @@ describe("OMP Extension Provider Registration & Lifecycle", () => {
 		expect(harness.events.has("session_switch")).toBe(true);
 		expect(harness.events.has("session_shutdown")).toBe(true);
 
-		// Both /agy and /antigravity registered when non-colliding
-		expect(harness.commands.has("agy")).toBe(true);
+		// In side-by-side mode (providerId === "antigravity-native"), registers /antigravity
+		// without claiming /agy so it never collides with a legacy /agy bridge.
 		expect(harness.commands.has("antigravity")).toBe(true);
+		expect(harness.commands.has("agy")).toBe(false);
 	});
 
 	test("registers session_before_compact ONLY when explicitly opted in and skips colliding /antigravity alias", () => {
@@ -600,7 +601,7 @@ describe("/agy Slash Commands", () => {
 
 		const harness = createMockOmpApi();
 		instance.register(harness.api);
-		const agyCmd = harness.commands.get("agy")!;
+		const agyCmd = harness.commands.get("antigravity")!;
 		const uiMock = createMockUiContext({ cwd: "/repo/client-work", sessionId: "sess-cmd" });
 
 		// 1. /agy accounts (initial default profile)
@@ -693,7 +694,7 @@ describe("/agy Slash Commands", () => {
 		instance.register(harness.api);
 		const uiMock = createMockUiContext();
 
-		await harness.commands.get("agy")!.handler("login work --isolated", uiMock.ctx);
+		await harness.commands.get("antigravity")!.handler("login work --isolated", uiMock.ctx);
 		const msg = uiMock.notifications.at(-1)!;
 		expect(msg.type).toBe("warning");
 		expect(msg.message.toLowerCase()).toContain("macos");
@@ -893,10 +894,17 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 
 		expect(() => instance.register(throwingApi)).not.toThrow();
 		expect(harness.providers.has(DEFAULT_PROVIDER_ID)).toBe(true);
-		expect(harness.commands.has("agy")).toBe(true);
 		expect(harness.commands.has("antigravity")).toBe(true);
+		expect(harness.commands.has("agy")).toBe(false);
 
-		// Also remains clean when both getCommands() and alias registerCommand("antigravity") throw
+		// In promoted mode (providerId === "antigravity"), registers /agy and skips colliding /antigravity alias cleanly
+		const promoted = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir, OMP_ANTIGRAVITY_PROVIDER_ID: "antigravity" },
+		});
 		const harness2 = createMockOmpApi();
 		const collidingApi: OmpExtensionApi = {
 			...harness2.api,
@@ -913,7 +921,7 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 			},
 		};
 
-		expect(() => instance.register(collidingApi)).not.toThrow();
+		expect(() => promoted.register(collidingApi)).not.toThrow();
 		expect(harness2.commands.has("agy")).toBe(true);
 		expect(harness2.commands.has("antigravity")).toBe(false);
 	});
@@ -1110,7 +1118,7 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 		expect(blockedMsg.errorMessage).toContain("taskDepth=1");
 
 		// 4. Verify /agy routing and /agy status resolve ctx.agent.name + /tan depth=1
-		const agyCmd = harness.commands.get("agy")!;
+		const agyCmd = harness.commands.get("antigravity")!;
 		await agyCmd.handler("routing", subUi.ctx);
 		expect(subUi.notifications.at(-1)?.message).toContain("Effective profile: research-pool");
 		expect(subUi.notifications.at(-1)?.message).toContain("Agent: researcher (depth=1)");
@@ -1282,7 +1290,7 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 
 		const harness = createMockOmpApi();
 		instance.register(harness.api);
-		const agyCmd = harness.commands.get("agy")!;
+		const agyCmd = harness.commands.get("antigravity")!;
 		const uiMock = createMockUiContext({ sessionId: "sess-logout" });
 
 		// Create isolated profile & populate isolated directory on disk
