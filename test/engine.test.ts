@@ -24,7 +24,9 @@ import {
 	type EngineAcpClient,
 	type EngineHostLease,
 	type EngineHostPool,
+	type EngineMcpBridge,
 } from "../src/core/engine.ts";
+import type { McpBridgeOptions } from "../src/core/mcp-bridge.ts";
 import { AgyModelCatalog } from "../src/core/models.ts";
 import { ProfileStore } from "../src/core/profiles.ts";
 import { SessionStore } from "../src/core/session-store.ts";
@@ -112,8 +114,10 @@ class FakeAcpClient implements EngineAcpClient {
 	readonly appliedConfigs: Array<{ sessionId: string; desired: DesiredSessionConfig }> = [];
 
 	#nextSessionSeq = 1;
+	onSessionNew?: (params: AcpSessionNewParams) => Promise<AcpSessionInfo>;
 	onSessionResume?: (params: AcpSessionResumeParams) => Promise<AcpSessionInfo>;
 	onSessionLoad?: (params: AcpSessionLoadParams) => Promise<AcpSessionInfo>;
+	onSessionCancel?: (sessionId: string) => Promise<void>;
 	onSessionPrompt: (ctx: FakePromptContext) => Promise<AcpPromptResult>;
 
 	constructor(
@@ -130,6 +134,9 @@ class FakeAcpClient implements EngineAcpClient {
 
 	async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionInfo> {
 		this.newCalls.push(params);
+		if (this.onSessionNew) {
+			return this.onSessionNew(params);
+		}
 		const sessionId = `${this.profileId}-agy-${this.#nextSessionSeq++}`;
 		this.sessionMcpServers.set(sessionId, params.mcpServers ?? []);
 		return {
@@ -240,6 +247,9 @@ class FakeAcpClient implements EngineAcpClient {
 
 	async sessionCancel(sessionId: string): Promise<void> {
 		this.cancelCalls.push(sessionId);
+		if (this.onSessionCancel) {
+			return this.onSessionCancel(sessionId);
+		}
 	}
 
 	async sessionClose(_sessionId: string): Promise<void> {}
@@ -253,6 +263,7 @@ class FakeHostPool implements EngineHostPool {
 	readonly clients = new Map<string, FakeAcpClient>();
 	readonly acquireCalls: AcpHostAcquireParams[] = [];
 	readonly appliedConfigs: Array<{ profileId: string; sessionId: string; desired: DesiredSessionConfig }> = [];
+	readonly shutdownAllCalls: Array<number | undefined> = [];
 	activeLeases = 0;
 
 	readonly #onPrompt: (ctx: FakePromptContext) => Promise<AcpPromptResult>;
@@ -321,7 +332,8 @@ class FakeHostPool implements EngineHostPool {
 		};
 	}
 
-	async shutdownAll(): Promise<void> {
+	async shutdownAll(forceKillMs?: number): Promise<void> {
+		this.shutdownAllCalls.push(forceKillMs);
 		for (const client of this.clients.values()) {
 			await client.close();
 		}
@@ -341,6 +353,7 @@ function createHarness(options?: {
 		ctx: { sessionId: string; profileId: string; approvalMode?: "default" | "auto_edit" | "yolo" },
 	) => Promise<AcpPermissionResponse>;
 	onNotice?: (level: "info" | "warning" | "error", message: string, meta?: Record<string, unknown>) => void;
+	mcpBridgeFactory?: (options: McpBridgeOptions) => EngineMcpBridge;
 }) {
 	const rootDir = options?.rootDir ?? makeTempDir();
 	const clock = options?.clock ?? { now: () => 1_765_000_000_000 };
@@ -377,6 +390,7 @@ function createHarness(options?: {
 		inactivityTimeoutMin: options?.inactivityTimeoutMin ?? 0,
 		onPermissionRequest: options?.onPermissionRequest,
 		onNotice: options?.onNotice,
+		mcpBridgeFactory: options?.mcpBridgeFactory,
 	});
 
 	return {
@@ -708,7 +722,8 @@ describe("AntigravityEngine", () => {
 
 		expect(msg.stopReason).toBe("error");
 		expect(msg.errorStatus).toBe(403);
-		expect(msg.errorId).toBe("TOS_VIOLATION");
+		expect(msg.errorId).toBeUndefined();
+		expect(msg.errorMessage).toContain("TOS_VIOLATION");
 		// MUST NOT rotate to overflow "work" profile!
 		expect(harness.hostPool.acquireCalls.map(c => c.profile.id)).toEqual(["default"]);
 		expect(notices.some(n => n.level === "error" && n.message.includes("TOS_VIOLATION"))).toBe(true);
@@ -737,16 +752,17 @@ describe("AntigravityEngine", () => {
 
 		expect(singleRes.stopReason).toBe("error");
 		expect(singleRes.errorStatus).toBe(429);
-		expect(singleRes.errorId).toBe("RESOURCE_EXHAUSTED");
+		expect(singleRes.errorId).toBeUndefined();
+		expect(singleRes.errorMessage).toContain("Individual quota reached");
 		const cooldowns = hSingle.accountRouter.getCooldowns("default");
 		expect(cooldowns.some(c => c.scope === "counter:gemini" && c.state === "cooldown_timed")).toBe(true);
 		await hSingle.engine.shutdown();
 
 		// Part B: explicit overflow profile configured + 0 tools started -> cleanly overflows with notice & zero polluted warning text!
-		const notices: Array<{ level: string; message: string }> = [];
+		const notices: Array<{ level: string; message: string; meta?: Record<string, unknown> }> = [];
 		const hOverflow = createHarness({
 			profilesConfig: makeOverflowProfilesConfig(),
-			onNotice: (level, message) => notices.push({ level, message }),
+			onNotice: (level, message, meta) => notices.push({ level, message, meta }),
 			onPrompt: async ctx => {
 				if (ctx.profileId === "default") {
 					ctx.emitUpdate({
@@ -778,7 +794,11 @@ describe("AntigravityEngine", () => {
 		expect(overflowRes.providerPayload?.profileId).toBe("work");
 		expect(overflowRes.providerPayload?.overflowFrom).toBe("default");
 		expect(hOverflow.hostPool.acquireCalls.map(c => c.profile.id)).toEqual(["default", "work"]);
-		expect(notices.some(n => n.level === "warning" && n.message.includes("work"))).toBe(true);
+		const overflowNotice = notices.find(n => n.level === "warning" && n.message.includes("work"));
+		expect(overflowNotice).toBeDefined();
+		expect(overflowNotice?.meta?.overflow).toBe(true);
+		expect(overflowNotice?.meta?.overflowFrom).toBe("default");
+		expect(overflowNotice?.meta?.profileId).toBe("work");
 		await hOverflow.engine.shutdown();
 	});
 
@@ -869,7 +889,8 @@ describe("AntigravityEngine", () => {
 			.result();
 		expect(t2.stopReason).toBe("error");
 		expect(t2.errorStatus).toBe(401);
-		expect(t2.errorId).toBe("UNAUTHENTICATED");
+		expect(t2.errorId).toBeUndefined();
+		expect(t2.errorMessage).toContain("UNAUTHENTICATED");
 		expect(harness.hostPool.clients.get("default")?.authenticateCalls.length).toBe(1);
 
 		// Clear auth cooldown as if user refreshed login, advance clock past 5m window -> 1x retry allowed again!
@@ -1222,5 +1243,554 @@ describe("AntigravityEngine", () => {
 		expect(warnings.length).toBeGreaterThanOrEqual(1);
 		expect(warnings[0]).toContain("quiet");
 		await harness.engine.shutdown();
+	});
+
+	test("#4 releases halfOpenProbeInFlight on abort, empty prompt, inactivity timeout, abandoned parked turn, and session open failure", async () => {
+		let nowMs = 1_765_000_000_000;
+		let mode: "hang" | "park" | "ok" = "hang";
+		let capturedOnToolCall: McpBridgeOptions["onToolCall"] | undefined;
+		const capturedSignals: Array<AbortSignal | undefined> = [];
+
+		const harness = createHarness({
+			clock: { now: () => nowMs },
+			inactivityTimeoutMin: 0.001, // 60ms hard inactivity timeout
+			mcpBridgeFactory: opts => {
+				capturedOnToolCall = opts.onToolCall;
+				return {
+					start: async () => {},
+					stop: async () => {},
+					setTools: () => {},
+					getAcpServerSpec: () => ({
+						type: "http",
+						name: "omp-additive-tools",
+						url: "http://127.0.0.1:9998/mcp",
+					}),
+					resolveToolResult: () => true,
+					cancelAllPending: () => {},
+				};
+			},
+			onPrompt: async ctx => {
+				capturedSignals.push(ctx.params.signal);
+				if (mode === "hang") {
+					return new Promise<AcpPromptResult>(() => {});
+				}
+				if (mode === "park") {
+					capturedOnToolCall?.({
+						callId: "mcp-halfopen-1",
+						toolName: "custom_probe_tool",
+						args: {},
+						resolve: () => {},
+					});
+					return new Promise<AcpPromptResult>(() => {});
+				}
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "recovered",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const putIntoHalfOpen = (): void => {
+			harness.accountRouter.recordError(
+				"default",
+				{
+					kind: "quota_exhausted",
+					status: 429,
+					code: "RESOURCE_EXHAUSTED",
+					message: "quota hit",
+					retryable: true,
+					rotatable: true,
+					resetsAtMs: nowMs + 60_000,
+				},
+				"gemini",
+				"gemini-4-neon",
+			);
+			nowMs += 310_000;
+		};
+
+		const assertProbeReleased = (): void => {
+			const cooldowns = harness.accountRouter.getCooldowns("default");
+			const entry = cooldowns.find(c => c.scope === "counter:gemini");
+			expect(entry?.state).toBe("half_open");
+			expect(entry?.halfOpenProbeInFlight).toBe(false);
+		};
+
+		// (a) Caller abort releases halfOpenProbeInFlight and aborts sessionPrompt signal!
+		putIntoHalfOpen();
+		mode = "hang";
+		const abortCtrl = new AbortController();
+		const abortStream = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "abort me" }] },
+			{ sessionId: "ho-abort", cwd: "/repo", signal: abortCtrl.signal },
+		);
+		await Bun.sleep(10);
+		abortCtrl.abort();
+		const abortRes = await abortStream.result();
+		expect(abortRes.stopReason).toBe("aborted");
+		expect(capturedSignals[capturedSignals.length - 1]?.aborted).toBe(true);
+		assertProbeReleased();
+
+		// (b) Empty prompt (no user message) releases halfOpenProbeInFlight!
+		putIntoHalfOpen();
+		const emptyRes = await harness.engine
+			.streamSimple(TEST_MODEL, { messages: [] }, { sessionId: "ho-empty", cwd: "/repo" })
+			.result();
+		expect(emptyRes.stopReason).toBe("error");
+		expect(emptyRes.errorStatus).toBe(400);
+		assertProbeReleased();
+
+		// (c) Inactivity timeout releases halfOpenProbeInFlight and aborts sessionPrompt signal!
+		putIntoHalfOpen();
+		mode = "hang";
+		const timeoutRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hang until timeout" }] },
+				{ sessionId: "ho-timeout", cwd: "/repo" },
+			)
+			.result();
+		expect(timeoutRes.stopReason).toBe("error");
+		expect(timeoutRes.errorStatus).toBe(408);
+		expect(capturedSignals[capturedSignals.length - 1]?.aborted).toBe(true);
+		assertProbeReleased();
+
+		// (d) Abandoned parked turn releases halfOpenProbeInFlight and aborts sessionPrompt signal!
+		putIntoHalfOpen();
+		mode = "park";
+		const parkedStep = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [{ role: "user", content: "park on tool" }],
+					tools: [{ name: "custom_probe_tool", description: "probe tool" }],
+				},
+				{ sessionId: "ho-park", cwd: "/repo" },
+			)
+			.result();
+		expect(parkedStep.stopReason).toBe("toolUse");
+		const parkedPromptSignal = capturedSignals[capturedSignals.length - 1];
+		expect(parkedPromptSignal?.aborted).toBe(false);
+
+		// New unrelated user turn abandons the parked turn -> releases probe -> succeeds immediately!
+		mode = "ok";
+		const replacementRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "brand new question" }] },
+				{ sessionId: "ho-park", cwd: "/repo" },
+			)
+			.result();
+		expect(parkedPromptSignal?.aborted).toBe(true);
+		expect(replacementRes.stopReason).toBe("stop");
+		expect(replacementRes.content).toEqual([{ type: "text", text: "recovered" }]);
+
+		// (e) Pre-prompt session/new failure releases halfOpenProbeInFlight!
+		putIntoHalfOpen();
+		const client = harness.hostPool.getOrCreateClient("default");
+		client.onSessionNew = async () => {
+			throw new AcpRpcError("session/new failed transiently", -32000, undefined, "session/new");
+		};
+		const openFailRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "open fail" }] },
+				{ sessionId: "ho-openfail", cwd: "/repo" },
+			)
+			.result();
+		expect(openFailRes.stopReason).toBe("error");
+		assertProbeReleased();
+
+		// Subsequent turn succeeds and transitions profile back to healthy!
+		client.onSessionNew = undefined;
+		mode = "ok";
+		const okRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "recover now" }] },
+				{ sessionId: "ho-recover", cwd: "/repo" },
+			)
+			.result();
+		expect(okRes.stopReason).toBe("stop");
+		expect(harness.accountRouter.getCooldowns("default").find(c => c.scope === "counter:gemini")?.state).toBe(
+			"healthy",
+		);
+		await harness.engine.shutdown();
+	});
+
+	test("#9 does not poison #mcpBridges on start() failure, cleans up ephemeral bridges, and enforces LRU cap of 32 named bridges", async () => {
+		let createdSeq = 0;
+		let failFirstStart = true;
+		const bridgeLog: Array<{ id: number; started: boolean; stopped: boolean }> = [];
+
+		const harness = createHarness({
+			mcpBridgeFactory: () => {
+				const entry = { id: ++createdSeq, started: false, stopped: false };
+				bridgeLog.push(entry);
+				return {
+					start: async () => {
+						if (failFirstStart) {
+							failFirstStart = false;
+							throw new Error("EADDRINUSE simulated failure");
+						}
+						entry.started = true;
+					},
+					stop: async () => {
+						entry.stopped = true;
+					},
+					setTools: () => {},
+					getAcpServerSpec: () => {
+						if (!entry.started) {
+							throw new Error("Poisoned unstarted bridge accessed!");
+						}
+						return {
+							type: "http",
+							name: "omp-additive-tools",
+							url: `http://127.0.0.1:${10_000 + entry.id}/mcp`,
+						};
+					},
+					resolveToolResult: () => true,
+					cancelAllPending: () => {},
+				};
+			},
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "ok",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const ctxWithTool: OmpContext = {
+			messages: [{ role: "user", content: "run tool" }],
+			tools: [{ name: "custom_ext", description: "additive tool" }],
+		};
+
+		// 1. First attempt fails bridge.start() -> NOT cached/poisoned!
+		const failed = await harness.engine
+			.streamSimple(TEST_MODEL, ctxWithTool, { sessionId: "retry-bridge-sess", cwd: "/repo" })
+			.result();
+		expect(failed.stopReason).toBe("error");
+		expect(bridgeLog[0]?.started).toBe(false);
+		expect(bridgeLog[0]?.stopped).toBe(true);
+
+		// Second attempt for SAME sessionId creates a clean new bridge and succeeds!
+		const recovered = await harness.engine
+			.streamSimple(TEST_MODEL, ctxWithTool, { sessionId: "retry-bridge-sess", cwd: "/repo" })
+			.result();
+		expect(recovered.stopReason).toBe("stop");
+		expect(bridgeLog[1]?.started).toBe(true);
+		expect(bridgeLog[1]?.stopped).toBe(false);
+
+		// 2. Ephemeral turn (!options.sessionId) stops and removes its bridge immediately on completion!
+		const ephRes = await harness.engine
+			.streamSimple(TEST_MODEL, ctxWithTool, { cwd: "/repo" })
+			.result();
+		expect(ephRes.stopReason).toBe("stop");
+		expect(bridgeLog[2]?.started).toBe(true);
+		expect(bridgeLog[2]?.stopped).toBe(true);
+
+		// 3. LRU cap of 32 named bridges: create 32 more named sessions (total 33 with "retry-bridge-sess").
+		// Touch "retry-bridge-sess" before creating the 33rd so "named-1" (oldest untouched) is evicted instead!
+		for (let i = 1; i <= 31; i += 1) {
+			const res = await harness.engine
+				.streamSimple(TEST_MODEL, ctxWithTool, { sessionId: `named-${i}`, cwd: "/repo" })
+				.result();
+			expect(res.stopReason).toBe("stop");
+		}
+		// At 32 named bridges total ("retry-bridge-sess" + named-1..named-31): none evicted yet.
+		expect(bridgeLog[1]?.stopped).toBe(false);
+		const named1Bridge = bridgeLog[3];
+		expect(named1Bridge?.stopped).toBe(false);
+
+		// Touch "retry-bridge-sess" to promote it to MRU before adding named-32.
+		await harness.engine
+			.streamSimple(TEST_MODEL, ctxWithTool, { sessionId: "retry-bridge-sess", cwd: "/repo" })
+			.result();
+
+		// Adding named-32 exceeds cap of 32 -> evicts & stops "named-1", keeps "retry-bridge-sess" alive!
+		await harness.engine
+			.streamSimple(TEST_MODEL, ctxWithTool, { sessionId: "named-32", cwd: "/repo" })
+			.result();
+		expect(bridgeLog[1]?.stopped).toBe(false);
+		expect(named1Bridge?.stopped).toBe(true);
+
+		await harness.engine.shutdown();
+	});
+
+	test("#10 shutdown() bounds hung sessionCancel to 200ms and calls hostPool.shutdownAll(1_200)", async () => {
+		const harness = createHarness({
+			onPrompt: async () => new Promise<AcpPromptResult>(() => {}),
+		});
+		const client = harness.hostPool.getOrCreateClient("default");
+		client.onSessionCancel = async () => new Promise<void>(() => {});
+
+		const stream = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "long hung turn" }] },
+			{ sessionId: "shutdown-bound-sess", cwd: "/repo" },
+		);
+		await Bun.sleep(15);
+
+		const startMs = Date.now();
+		await harness.engine.shutdown();
+		const elapsedMs = Date.now() - startMs;
+
+		const msg = await stream.result();
+		expect(msg.stopReason).toBe("aborted");
+		expect(elapsedMs).toBeLessThan(900);
+		expect(harness.hostPool.shutdownAllCalls).toEqual([1_200]);
+	});
+
+	test("#11 #openOrResumeAcpSession immediately propagates fatal 403/401/429/aborted errors without falling back to session/load or session/new", async () => {
+		const createSeededRoot = (): string => {
+			const dir = makeTempDir();
+			const seed = createHarness({ rootDir: dir });
+			seed.sessionStore.set({
+				ompSessionId: "fatal-resume-sess",
+				agyConversationId: "persisted-agy-42",
+				profileId: "default",
+				profileHash: "ignored",
+				cwd: "/repo",
+				modelId: "gemini-4-neon",
+				modelSlug: "gemini-4-neon-high",
+				updatedAtMs: 1_765_000_000_000,
+			});
+			seed.sessionStore.flushSync();
+			return dir;
+		};
+
+		// Case A: session/resume throws 403 TOS_VIOLATION -> NEVER falls back to session/load or session/new!
+		const hTos = createHarness({
+			rootDir: createSeededRoot(),
+			profilesConfig: makeOverflowProfilesConfig(),
+		});
+		const cTos = hTos.hostPool.getOrCreateClient("default");
+		cTos.onSessionResume = async () => {
+			throw new AcpRpcError("TOS_VIOLATION: suspended", 403, { status: 403 }, "session/resume");
+		};
+		const tosRes = await hTos.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hi" }] },
+				{ sessionId: "fatal-resume-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(tosRes.stopReason).toBe("error");
+		expect(tosRes.errorStatus).toBe(403);
+		expect(cTos.resumeCalls.length).toBe(1);
+		expect(cTos.loadCalls.length).toBe(0);
+		expect(cTos.newCalls.length).toBe(0);
+		await hTos.engine.shutdown();
+
+		// Case B: session/resume throws 429 RESOURCE_EXHAUSTED -> propagates to overflow without session/load or session/new on default!
+		const hQuota = createHarness({
+			rootDir: createSeededRoot(),
+			profilesConfig: makeOverflowProfilesConfig(),
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: `served-by-${ctx.profileId}`,
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+		const cQuota = hQuota.hostPool.getOrCreateClient("default");
+		cQuota.onSessionResume = async () => {
+			throw new AcpRpcError("RESOURCE_EXHAUSTED: quota reached", 429, { status: 429 }, "session/resume");
+		};
+		const quotaRes = await hQuota.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hi" }] },
+				{ sessionId: "fatal-resume-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(quotaRes.stopReason).toBe("stop");
+		expect(quotaRes.content).toEqual([{ type: "text", text: "served-by-work" }]);
+		expect(cQuota.resumeCalls.length).toBe(1);
+		expect(cQuota.loadCalls.length).toBe(0);
+		expect(cQuota.newCalls.length).toBe(0);
+		await hQuota.engine.shutdown();
+
+		// Case C: session/resume fails with -32601 -> tries session/load -> session/load throws 403 -> NEVER calls session/new!
+		const hLoadTos = createHarness({ rootDir: createSeededRoot() });
+		const cLoadTos = hLoadTos.hostPool.getOrCreateClient("default");
+		cLoadTos.onSessionResume = async () => {
+			throw new AcpRpcError("Method not found", -32601, undefined, "session/resume");
+		};
+		cLoadTos.onSessionLoad = async () => {
+			throw new AcpRpcError("TOS_VIOLATION: account restricted", 403, { status: 403 }, "session/load");
+		};
+		const loadTosRes = await hLoadTos.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hi" }] },
+				{ sessionId: "fatal-resume-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(loadTosRes.stopReason).toBe("error");
+		expect(loadTosRes.errorStatus).toBe(403);
+		expect(cLoadTos.resumeCalls.length).toBe(1);
+		expect(cLoadTos.loadCalls.length).toBe(1);
+		expect(cLoadTos.newCalls.length).toBe(0);
+		await hLoadTos.engine.shutdown();
+
+		// Case D: session/resume throws 401 UNAUTHENTICATED -> triggers 1x re-auth retry instead of falling back to session/load!
+		let authResumeAttempt = 0;
+		const hAuth = createHarness({
+			rootDir: createSeededRoot(),
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "reauthed-resumed",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+		const cAuth = hAuth.hostPool.getOrCreateClient("default");
+		cAuth.onSessionResume = async params => {
+			authResumeAttempt += 1;
+			if (authResumeAttempt === 1) {
+				throw new AcpRpcError("UNAUTHENTICATED", 401, { status: 401 }, "session/resume");
+			}
+			return { sessionId: params.sessionId };
+		};
+		const authRes = await hAuth.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hi" }] },
+				{ sessionId: "fatal-resume-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(authRes.stopReason).toBe("stop");
+		expect(authRes.content).toEqual([{ type: "text", text: "reauthed-resumed" }]);
+		expect(cAuth.authenticateCalls).toEqual(["oauth-personal"]);
+		expect(cAuth.resumeCalls.length).toBe(2);
+		expect(cAuth.loadCalls.length).toBe(0);
+		expect(cAuth.newCalls.length).toBe(0);
+		await hAuth.engine.shutdown();
+
+		// Case E: session/resume throws AbortError -> immediately aborts without session/load or session/new!
+		const hAbort = createHarness({ rootDir: createSeededRoot() });
+		const cAbort = hAbort.hostPool.getOrCreateClient("default");
+		cAbort.onSessionResume = async () => {
+			const err = new Error("Request aborted");
+			err.name = "AbortError";
+			throw err;
+		};
+		const abortRes = await hAbort.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "hi" }] },
+				{ sessionId: "fatal-resume-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(abortRes.stopReason).toBe("aborted");
+		expect(cAbort.resumeCalls.length).toBe(1);
+		expect(cAbort.loadCalls.length).toBe(0);
+		expect(cAbort.newCalls.length).toBe(0);
+		await hAbort.engine.shutdown();
+	});
+
+	test("#12 rejects overlapping active turn on same sessionKey cleanly without clobbering active turn", async () => {
+		const gate = Promise.withResolvers<void>();
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "first-part-",
+				});
+				await gate.promise;
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "second-part",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const turn1 = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "turn 1" }] },
+			{ sessionId: "same-session", cwd: "/repo" },
+		);
+
+		// Wait until turn 1 is actively running in sessionPrompt.
+		await Bun.sleep(10);
+
+		const turn2 = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "overlapping turn 2" }] },
+			{ sessionId: "same-session", cwd: "/repo" },
+		);
+
+		const res2 = await turn2.result();
+		expect(res2.stopReason).toBe("error");
+		expect(res2.errorStatus).toBe(409);
+		expect(res2.errorMessage).toContain("already active");
+
+		// Turn 1 was NOT clobbered and still completes cleanly!
+		gate.resolve();
+		const res1 = await turn1.result();
+		expect(res1.stopReason).toBe("stop");
+		expect(res1.content).toEqual([{ type: "text", text: "first-part-second-part" }]);
+		expect(harness.hostPool.activeLeases).toBe(0);
+
+		// After turn 1 settles, a subsequent turn on the same sessionKey runs normally!
+		const turn3 = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "turn 3" }] },
+			{ sessionId: "same-session", cwd: "/repo" },
+		);
+		const res3 = await turn3.result();
+		expect(res3.stopReason).toBe("stop");
+		await harness.engine.shutdown();
+	});
+
+	test("#21 AntigravityEngineOptions allows omitting optional profileStore", async () => {
+		const rootDir = makeTempDir();
+		const profileStore = new ProfileStore({ rootDir });
+		profileStore.load();
+		const accountRouter = new AccountRouter({ profileStore, providerId: "antigravity-native" });
+		const hostPool = new FakeHostPool(async ctx => {
+			ctx.emitUpdate({
+				kind: "agent_message_chunk",
+				sessionId: ctx.params.sessionId,
+				text: "no-profile-store-ok",
+			});
+			return { stopReason: "end_turn" };
+		});
+		const modelCatalog = new AgyModelCatalog();
+		const sessionStore = new SessionStore({ rootDir });
+
+		const engine = new AntigravityEngine({
+			providerId: "antigravity-native",
+			apiId: "antigravity-native-acp",
+			binaryPath: "agy",
+			accountRouter,
+			hostPool,
+			modelCatalog,
+			sessionStore,
+		});
+
+		const msg = await engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "ping" }] },
+				{ sessionId: "optional-ps-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(msg.stopReason).toBe("stop");
+		expect(msg.content).toEqual([{ type: "text", text: "no-profile-store-ok" }]);
+		await engine.shutdown();
 	});
 });

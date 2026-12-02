@@ -449,7 +449,6 @@ export class StepWriter {
 		const isAborted = aborted || error.kind === "aborted";
 		this.#output.stopReason = isAborted ? "aborted" : "error";
 		this.#output.errorStatus = error.status;
-		this.#output.errorId = error.code;
 		this.#output.errorMessage = redactSecrets(error.message);
 
 		if (payload) {

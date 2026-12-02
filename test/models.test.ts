@@ -207,6 +207,92 @@ describe("AgyModelCatalog", () => {
 		expect(afterFail.map(m => m.id)).toEqual(["gemini-5-future"]);
 	});
 
+	test("discover() preserves scrubbed options.env without spreading host process.env underneath", async () => {
+		const prevGeminiKey = process.env.GEMINI_API_KEY;
+		const prevGoogleKey = process.env.GOOGLE_API_KEY;
+		process.env.GEMINI_API_KEY = "host-secret-gemini-key";
+		process.env.GOOGLE_API_KEY = "host-secret-google-key";
+
+		try {
+			let capturedEnv: Record<string, string | undefined> = {};
+			const runner: AgyCommandRunner = {
+				async exec(_binary, _args, options) {
+					capturedEnv = options.env;
+					return {
+						exitCode: 0,
+						stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+						stderr: "",
+					};
+				},
+			};
+
+			const catalog = new AgyModelCatalog({ runner });
+			await catalog.discover({
+				env: {
+					PATH: "/usr/bin",
+					HOME: "/tmp/isolated-profile",
+				},
+			});
+
+			expect(capturedEnv.GEMINI_API_KEY).toBeUndefined();
+			expect(capturedEnv.GOOGLE_API_KEY).toBeUndefined();
+			expect(capturedEnv.HOME).toBe("/tmp/isolated-profile");
+			expect(capturedEnv[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe(AGY_DISABLE_AUTO_UPDATE_ENV_VALUE);
+		} finally {
+			if (prevGeminiKey === undefined) {
+				delete process.env.GEMINI_API_KEY;
+			} else {
+				process.env.GEMINI_API_KEY = prevGeminiKey;
+			}
+			if (prevGoogleKey === undefined) {
+				delete process.env.GOOGLE_API_KEY;
+			} else {
+				process.env.GOOGLE_API_KEY = prevGoogleKey;
+			}
+		}
+	});
+
+	test("discover() coalesces concurrent calls onto a single in-flight agy models subprocess", async () => {
+		let execCount = 0;
+		const gate = Promise.withResolvers<void>();
+
+		const runner: AgyCommandRunner = {
+			async exec() {
+				execCount += 1;
+				await gate.promise;
+				return {
+					exitCode: 0,
+					stdout: "gemini-5-coalesced-high\tGemini 5 Coalesced (High)\n",
+					stderr: "",
+				};
+			},
+		};
+
+		const catalog = new AgyModelCatalog({ runner });
+
+		const p1 = catalog.discover();
+		const p2 = catalog.discover();
+		const p3 = catalog.discover();
+		const p4 = catalog.discover({ force: true });
+
+		await Promise.resolve();
+		expect(execCount).toBe(1);
+
+		gate.resolve();
+		const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+		expect(execCount).toBe(1);
+		expect(r1.map(m => m.id)).toEqual(["gemini-5-coalesced"]);
+		expect(r2.map(m => m.id)).toEqual(["gemini-5-coalesced"]);
+		expect(r3.map(m => m.id)).toEqual(["gemini-5-coalesced"]);
+		expect(r4.map(m => m.id)).toEqual(["gemini-5-coalesced"]);
+		// Callers receive independent cloned arrays.
+		expect(r1).not.toBe(r2);
+
+		// Once settled, a subsequent forced refresh invokes a new subprocess cleanly.
+		await catalog.discover({ force: true });
+		expect(execCount).toBe(2);
+	});
+
 	test("resolves efforts, clamps requiresEffort when reasoning disabled, and handles prefixes/slugs", () => {
 		const catalog = new AgyModelCatalog();
 

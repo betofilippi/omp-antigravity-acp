@@ -20,7 +20,11 @@ import type {
 	RouteRequest,
 	RoutingRule,
 } from "../core/types.ts";
-import type { OmpCommandContext, OmpExtensionApi } from "./omp-antigravity-acp.ts";
+import type {
+	OmpAgentIdentity,
+	OmpCommandContext,
+	OmpExtensionApi,
+} from "./omp-antigravity-acp.ts";
 
 export type StepDisplayMode = "inline" | "cards" | "off";
 
@@ -54,6 +58,7 @@ export interface CommandProfileStoreLike {
 			timeoutMs?: number;
 			signal?: AbortSignal;
 			allowUnsafeMacOsIsolated?: boolean;
+			onOutput?: (chunk: string) => void;
 		},
 	): Promise<CommandLoginResult>;
 }
@@ -113,6 +118,7 @@ export interface CommandHostPoolStats {
 
 export interface CommandHostPoolLike {
 	stats(): CommandHostPoolStats | Record<string, unknown>;
+	evictProfile?(profileId: string, forceKillMs?: number): Promise<void> | void;
 }
 
 export interface AgyCommandDeps {
@@ -159,17 +165,94 @@ const SUBCOMMANDS: ReadonlyArray<{ name: string; description: string }> = [
 	{ name: "help", description: "Show `/agy` command reference" },
 ];
 
+const LOGIN_OUTPUT_THROTTLE_MS = 200;
+const MAX_LOGIN_OUTPUT_LINE_LEN = 1_024;
+const MAX_BUFFERED_LOGIN_LINES = 16;
+
+function stripAsciiControlChars(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		// Strip ANSI CSI escape sequences (ESC [ ... final-byte) cleanly.
+		if (code === 0x1b && text.charCodeAt(i + 1) === 0x5b) {
+			let j = i + 2;
+			while (j < text.length) {
+				const c = text.charCodeAt(j);
+				if (c >= 0x40 && c <= 0x7e) {
+					i = j;
+					break;
+				}
+				j += 1;
+			}
+			continue;
+		}
+		if (code === 0x0a || (code >= 0x20 && code !== 0x7f)) {
+			out += text[i];
+		}
+	}
+	return out;
+}
+
+/**
+ * Normalize OMP 19.4.1+ `ExtensionAgentIdentity` (and legacy `{ role, depth }`
+ * test contexts) into `AccountRouter` / `NxtPolicyAdapter` routing hints.
+ *
+ * `/tan` clones report `{ kind: "sub", depth: 0 }` in OMP 19.4.1; they are
+ * elevated to `taskDepth = 1` so subagent model & foreground protections apply.
+ */
+export function resolveAgentRoutingHints(agent?: OmpAgentIdentity): {
+	agentRole?: string;
+	taskDepth: number;
+	parentSessionId?: string;
+} {
+	const rawRole = agent?.name ?? agent?.role;
+	const agentRole = typeof rawRole === "string" && rawRole.trim().length > 0 ? rawRole.trim() : undefined;
+	const taskDepth =
+		typeof agent?.depth === "number"
+			? agent.kind === "sub" && agent.depth === 0
+				? 1
+				: agent.depth
+			: agent?.kind === "sub"
+				? 1
+				: 0;
+	const parentSessionId =
+		typeof agent?.parentId === "string" && agent.parentId.trim().length > 0
+			? agent.parentId.trim()
+			: undefined;
+
+	return {
+		...(agentRole !== undefined ? { agentRole } : {}),
+		taskDepth,
+		...(parentSessionId !== undefined ? { parentSessionId } : {}),
+	};
+}
+
 /**
  * Sanitize multi-line text for OMP TUI / notification output:
  * - Expands raw tabs to spaces
- * - Strips ASCII control chars (except `\n`)
+ * - Strips ASCII control chars (except `\n`) and ANSI CSI escape sequences
  * - Redacts tokens, API keys, and sensitive JSON fields
  */
 export function sanitizeDisplayText(text: string): string {
 	const redacted = redactSecrets(text);
 	const noCr = redacted.replace(/\r\n?/g, "\n");
 	const noTabs = noCr.replace(/\t/g, "  ");
-	return noTabs.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+	return stripAsciiControlChars(noTabs);
+}
+
+function sanitizeLoginOutputChunk(chunk: string): string[] {
+	const cleaned = sanitizeDisplayText(chunk);
+	const lines: string[] = [];
+	for (const rawLine of cleaned.split("\n")) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+		lines.push(
+			trimmed.length <= MAX_LOGIN_OUTPUT_LINE_LEN
+				? trimmed
+				: `${trimmed.slice(0, MAX_LOGIN_OUTPUT_LINE_LEN - 1)}…`,
+		);
+	}
+	return lines;
 }
 
 /** Sanitize a single-line status/table cell value. */
@@ -293,9 +376,16 @@ export function registerAgyCommands(
 	});
 	registeredNames.push("agy");
 
-	const existingNames = new Set(
-		(pi.getCommands?.() ?? []).map(cmd => cmd.name.trim().toLowerCase()),
-	);
+	let existingNames = new Set<string>();
+	try {
+		existingNames = new Set(
+			(pi.getCommands?.() ?? []).map(cmd => cmd.name.trim().toLowerCase()),
+		);
+	} catch {
+		// Runtime action methods (including `pi.getCommands()`) throw
+		// `ExtensionRuntimeNotInitializedError` during extension loading in OMP 19.4.1+.
+		// Fall through and let the try/catch around `registerCommand` handle collisions.
+	}
 	if (!existingNames.has("antigravity")) {
 		try {
 			pi.registerCommand("antigravity", {
@@ -331,7 +421,7 @@ export async function executeAgyCommand(
 			result = await handleLogin(rest, ctx, deps);
 			break;
 		case "logout":
-			result = handleLogout(rest, ctx, deps);
+			result = await handleLogout(rest, ctx, deps);
 			break;
 		case "use":
 			result = handleUse(rest, ctx, deps);
@@ -402,13 +492,14 @@ function resolveEffectiveProfileId(
 	}
 
 	const { modelId, modelFamily } = resolveCurrentModelContext(ctx);
+	const agentHints = resolveAgentRoutingHints(ctx.agent);
 	const inspected = deps.accountRouter.inspectEffectiveRule({
 		sessionId,
 		cwd: ctx.cwd,
 		modelId,
 		modelFamily,
-		agentRole: ctx.agent?.role,
-		taskDepth: ctx.agent?.depth,
+		agentRole: agentHints.agentRole,
+		taskDepth: agentHints.taskDepth,
 	});
 
 	if (inspected) {
@@ -664,11 +755,65 @@ async function handleLogin(
 		};
 	}
 
-	const loginRes = await deps.profileStore.runOfficialLogin(profile.id, {
-		binaryPath: deps.binaryPath,
-		runner: deps.runner,
-		allowUnsafeMacOsIsolated: allowUnsafeMacOs,
-	});
+	const getNow = deps.nowMs ?? (() => Date.now());
+	let lastNotifiedMs = Number.NEGATIVE_INFINITY;
+	let pendingLines: string[] = [];
+	let flushTimer: Timer | undefined;
+
+	const flushPendingOutput = (): void => {
+		if (flushTimer !== undefined) {
+			clearTimeout(flushTimer);
+			flushTimer = undefined;
+		}
+		if (pendingLines.length === 0) return;
+		const message = pendingLines.join("\n");
+		pendingLines = [];
+		lastNotifiedMs = getNow();
+		ctx.ui.notify(message, "info");
+	};
+
+	const onOutput = (chunk: string): void => {
+		const lines = sanitizeLoginOutputChunk(chunk);
+		if (lines.length === 0) return;
+
+		for (const line of lines) {
+			if (pendingLines.length < MAX_BUFFERED_LOGIN_LINES) {
+				pendingLines.push(line);
+			}
+		}
+
+		const now = getNow();
+		const hasUrgentAuthPrompt = lines.some(line => /https?:\/\/|\bcode\b/i.test(line));
+		if (hasUrgentAuthPrompt || now - lastNotifiedMs >= LOGIN_OUTPUT_THROTTLE_MS) {
+			flushPendingOutput();
+			return;
+		}
+
+		if (flushTimer === undefined) {
+			const delayMs = Math.max(10, LOGIN_OUTPUT_THROTTLE_MS - (now - lastNotifiedMs));
+			flushTimer = setTimeout(() => {
+				flushTimer = undefined;
+				flushPendingOutput();
+			}, delayMs);
+			flushTimer.unref?.();
+		}
+	};
+
+	let loginRes: CommandLoginResult;
+	try {
+		loginRes = await deps.profileStore.runOfficialLogin(profile.id, {
+			binaryPath: deps.binaryPath,
+			runner: deps.runner,
+			allowUnsafeMacOsIsolated: allowUnsafeMacOs,
+			onOutput,
+		});
+	} finally {
+		if (flushTimer !== undefined) {
+			clearTimeout(flushTimer);
+			flushTimer = undefined;
+		}
+		flushPendingOutput();
+	}
 	deps.onStatusChanged?.(ctx);
 
 	if (!loginRes.ok) {
@@ -695,11 +840,11 @@ async function handleLogin(
 	};
 }
 
-function handleLogout(
+async function handleLogout(
 	args: readonly string[],
 	ctx: OmpCommandContext,
 	deps: AgyCommandDeps,
-): AgyCommandResult {
+): Promise<AgyCommandResult> {
 	let profileId: string | undefined;
 	let force = false;
 
@@ -721,12 +866,12 @@ function handleLogout(
 		return { ok: false, level: "error", text: "Usage: /agy logout <id> [--force]" };
 	}
 
-	const profile = deps.profileStore.getProfile(profileId);
-	if (!profile) {
+	const existing = deps.profileStore.getProfile(profileId);
+	if (!existing) {
 		return { ok: false, level: "error", text: `Profile "${profileId}" not found.` };
 	}
 
-	if (profile.storage === "default" && !force) {
+	if (existing.storage === "default" && !force) {
 		return {
 			ok: false,
 			level: "warning",
@@ -734,7 +879,17 @@ function handleLogout(
 		};
 	}
 
-	deps.profileStore.removeProfile(profileId, { force });
+	await deps.hostPool.evictProfile?.(profileId, 1_000);
+
+	const deleteIsolatedDir = existing.storage === "isolated";
+	const removed = deps.profileStore.removeProfile(profileId, {
+		force,
+		deleteIsolatedDir,
+	});
+	if (removed === false) {
+		return { ok: false, level: "error", text: `Profile "${profileId}" not found.` };
+	}
+
 	const sessionId = resolveSessionId(ctx, deps);
 	if (readPinnedProfileId(deps.accountRouter.getSessionPin(sessionId)) === profileId) {
 		deps.accountRouter.unpinSession(sessionId);
@@ -745,10 +900,9 @@ function handleLogout(
 	return {
 		ok: true,
 		level: "info",
-		text:
-			profile.storage === "isolated"
-				? `Removed isolated Antigravity profile "${profileId}" and its profile directory.`
-				: `Unregistered default Antigravity profile "${profileId}".`,
+		text: deleteIsolatedDir
+			? `Removed isolated Antigravity profile "${profileId}" and deleted its isolated profile directory.`
+			: `Unregistered default Antigravity profile "${profileId}" (~/.gemini credentials left untouched).`,
 	};
 }
 
@@ -814,12 +968,17 @@ function handleStatus(ctx: OmpCommandContext, deps: AgyCommandDeps): AgyCommandR
 	const cooldowns = deps.accountRouter.getCooldowns();
 	const activeCooldowns = cooldowns.filter(c => c.state !== "healthy");
 
+	const agentHints = resolveAgentRoutingHints(ctx.agent);
 	const lines: string[] = [
 		`Provider: ${deps.providerId}`,
 		`Active profile: ${active.profileId} (${profile ? `${profile.kind}, ${profile.billingClass}, ${profile.storage}` : "unknown"})`,
 		`Selection reason: ${active.source}`,
 		`Step display: ${deps.getStepDisplay()}`,
 	];
+	if (ctx.agent) {
+		const roleLabel = agentHints.agentRole ?? (agentHints.taskDepth > 0 ? "sub" : "main");
+		lines.push(`Agent: ${sanitizeSingleLine(roleLabel, 48)} (depth=${agentHints.taskDepth})`);
+	}
 
 	if (
 		typeof poolStats.aliveHosts === "number" ||
@@ -993,11 +1152,16 @@ function handleRouting(
 
 	const active = resolveEffectiveProfileId(ctx, deps);
 	const config = deps.profileStore.load();
+	const agentHints = resolveAgentRoutingHints(ctx.agent);
 	const lines: string[] = [
 		`Workspace: ${sanitizeSingleLine(ctx.cwd, 120)}`,
 		`Effective profile: ${active.profileId} (${active.source})`,
 		`Default profile: ${config.defaultProfileId}`,
 	];
+	if (ctx.agent) {
+		const roleLabel = agentHints.agentRole ?? (agentHints.taskDepth > 0 ? "sub" : "main");
+		lines.push(`Agent: ${sanitizeSingleLine(roleLabel, 48)} (depth=${agentHints.taskDepth})`);
+	}
 
 	if (config.rules.length === 0) {
 		lines.push("Rules: none (use `/agy routing --bind-workspace <profileId>` to add a workspace rule)");

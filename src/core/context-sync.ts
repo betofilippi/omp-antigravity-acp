@@ -22,6 +22,9 @@ import type {
 export const DEVELOPER_REMINDER_NOTICE =
 	"[antigravity-acp] Developer follow-up noted; awaiting next user prompt.";
 
+export const OVERSIZED_IMAGE_OMITTED_NOTICE =
+	"[image omitted: base64 payload exceeded 3 MiB ACP frame limit]";
+
 const DELTA_URI_PREFIX = "omp://session/context-delta/";
 const MAX_OLD_TOOL_RESULT_CHARS = 4_000;
 
@@ -441,23 +444,78 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 		}
 	}
 
-	// Step D: Latest user turn + images are preserved intact unless a single user text block
-	// alone exceeds maxFrameBytes.
+	const omitLargestImageBlock = (): boolean => {
+		let largestImageIdx = -1;
+		let largestImageBytes = -1;
+		for (let i = 0; i < currentUserBlocks.length; i++) {
+			const block = currentUserBlocks[i];
+			if (!block || block.type !== "image") continue;
+			const blockBytes = measureBlocksBytes([block]);
+			if (blockBytes > largestImageBytes) {
+				largestImageBytes = blockBytes;
+				largestImageIdx = i;
+			}
+		}
+		if (largestImageIdx === -1) return false;
+
+		currentUserBlocks.splice(largestImageIdx, 1);
+		if (!omittedImageNoticeAdded) {
+			currentUserBlocks.push({ type: "text", text: OVERSIZED_IMAGE_OMITTED_NOTICE });
+			omittedImageNoticeAdded = true;
+		}
+		truncated = true;
+		blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
+		byteLength = measureBlocksBytes(blocks);
+		return true;
+	};
+
+	let omittedImageNoticeAdded = false;
+
+	// Step D: If image payload(s) prevent fitting with reasonable room for user text,
+	// omit oversized image block(s) (largest first) and append an explicit omission notice
+	// BEFORE trimming user text so short prompts are never wiped out by a huge image.
+	if (byteLength > maxFrameBytes) {
+		const nonTextBlocks = currentUserBlocks.filter(block => block.type !== "text");
+		const nonTextBytes = measureBlocksBytes(
+			assemble(currentCompactionText, currentDeltaText, nonTextBlocks),
+		);
+		if (nonTextBlocks.some(block => block.type === "image") && nonTextBytes > maxFrameBytes - 256) {
+			while (byteLength > maxFrameBytes) {
+				if (!omitLargestImageBlock()) break;
+			}
+		}
+	}
+
+	// Step E: Trim oversized user text block(s) if the frame still exceeds maxFrameBytes.
 	if (byteLength > maxFrameBytes) {
 		for (let i = currentUserBlocks.length - 1; i >= 0 && byteLength > maxFrameBytes; i--) {
 			const block = currentUserBlocks[i];
 			if (!block || block.type !== "text") continue;
-			const excess = byteLength - maxFrameBytes;
-			const currentTextBytes = Buffer.byteLength(block.text, "utf8");
-			const targetBytes = Math.max(0, currentTextBytes - excess - 64);
-			currentUserBlocks[i] = {
-				type: "text",
-				text: truncateUtf8ToBytes(block.text, targetBytes, false),
-			};
-			truncated = true;
-			blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
-			byteLength = measureBlocksBytes(blocks);
+			if (omittedImageNoticeAdded && block.text === OVERSIZED_IMAGE_OMITTED_NOTICE) continue;
+			let currentBlock = block;
+			while (byteLength > maxFrameBytes && currentBlock.text.length > 0) {
+				const excess = byteLength - maxFrameBytes;
+				const currentTextBytes = Buffer.byteLength(currentBlock.text, "utf8");
+				const targetBytes = Math.max(0, currentTextBytes - excess - 64);
+				const nextText =
+					targetBytes > 0 ? truncateUtf8ToBytes(currentBlock.text, targetBytes, false) : "";
+				currentBlock = {
+					type: "text",
+					text: nextText.length < currentBlock.text.length ? nextText : "",
+				};
+				currentUserBlocks[i] = currentBlock;
+				truncated = true;
+				blocks = assemble(currentCompactionText, currentDeltaText, currentUserBlocks);
+				byteLength = measureBlocksBytes(blocks);
+			}
 		}
+	}
+
+	// Step F: Final safety pass — if image block(s) still push the frame over maxFrameBytes
+	// even after trimming delta history and text, omit oversized image block(s) so ACP
+	// never fails with raw -32098.
+	while (byteLength > maxFrameBytes) {
+		if (!omitLargestImageBlock()) break;
 	}
 
 	return {

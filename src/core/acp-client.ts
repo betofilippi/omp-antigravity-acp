@@ -47,6 +47,7 @@ export const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
 const DEFAULT_CLOSE_FORCE_KILL_MS = 3_000;
+const DEFAULT_STDOUT_DRAIN_ON_EXIT_MS = 250;
 
 export interface AcpSessionHandlers {
 	onSessionUpdate?: (update: AcpSessionUpdate) => void;
@@ -622,6 +623,7 @@ export class AcpClient {
 	#alive = false;
 	#closing = false;
 	#closePromise?: Promise<void>;
+	#stdoutReadPromise?: Promise<void>;
 	#exitNotified = false;
 	#initializeResult?: AcpInitializeResult;
 
@@ -709,7 +711,7 @@ export class AcpClient {
 		this.#exitNotified = false;
 		this.#processRegistry.register(proc.pid, proc.pid);
 
-		void this.#readStdoutLoop(proc);
+		this.#stdoutReadPromise = this.#readStdoutLoop(proc);
 		void this.#readStderrLoop(proc);
 		void this.#watchProcessExit(proc);
 
@@ -1004,6 +1006,18 @@ export class AcpClient {
 
 		this.#alive = false;
 		this.#processRegistry.unregister(proc.pid);
+
+		// Allow #readStdoutLoop to finish draining any final buffered JSON-RPC frames
+		// before settling remaining pending requests on fast-exiting servers (bounded
+		// so inherited grandchild FDs cannot hang exit handling).
+		const stdoutReadPromise = this.#stdoutReadPromise;
+		if (!this.#closing && stdoutReadPromise) {
+			await this.#awaitBounded(stdoutReadPromise, DEFAULT_STDOUT_DRAIN_ON_EXIT_MS);
+		}
+		if (this.#stdoutReadPromise === stdoutReadPromise) {
+			this.#stdoutReadPromise = undefined;
+		}
+
 		this.#abortAllInbound();
 		this.#failAllPending(
 			new Error(
@@ -1021,6 +1035,21 @@ export class AcpClient {
 				this.#logger?.warn("Error in AcpClient onExit callback", {
 					error: err instanceof Error ? redactSecrets(err.message) : String(err),
 				});
+			}
+		}
+	}
+
+	async #awaitBounded(target: Promise<void>, timeoutMs: number): Promise<void> {
+		let timer: Timer | undefined;
+		const timeout = new Promise<void>(resolve => {
+			timer = setTimeout(resolve, timeoutMs);
+			timer.unref?.();
+		});
+		try {
+			await Promise.race([target.catch(() => {}), timeout]);
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer);
 			}
 		}
 	}

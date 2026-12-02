@@ -120,6 +120,8 @@ export interface OfficialLoginOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	allowUnsafeMacOsIsolated?: boolean;
+	/** Optional live callback invoked with redacted stdout/stderr chunks during default Bun login. */
+	onOutput?: (chunk: string) => void;
 }
 
 export interface OfficialLoginResult {
@@ -130,85 +132,172 @@ export interface OfficialLoginResult {
 	macOsSafety: MacOsKeychainSafetyReport;
 }
 
+interface BunSubprocessExecOptions {
+	cwd?: string;
+	env: Record<string, string | undefined>;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	onOutput?: (chunk: string) => void;
+}
+
+async function readStreamWithCallback(
+	stream: ReadableStream<Uint8Array>,
+	onOutput?: (chunk: string) => void,
+): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder("utf-8");
+	let collected = "";
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+
+			const text = decoder.decode(value, { stream: true });
+			if (text) {
+				collected += text;
+				if (onOutput) {
+					try {
+						onOutput(text);
+					} catch {
+						// Never let UI output callbacks disrupt stream draining.
+					}
+				}
+			}
+		}
+
+		const tail = decoder.decode();
+		if (tail) {
+			collected += tail;
+			if (onOutput) {
+				try {
+					onOutput(tail);
+				} catch {
+					// Ignore callback errors.
+				}
+			}
+		}
+		return collected;
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// Ignore stream release errors.
+		}
+	}
+}
+
+async function execBunSubprocess(
+	binaryPath: string,
+	args: string[],
+	options: BunSubprocessExecOptions,
+): Promise<SubprocessResult> {
+	if (options.signal?.aborted) {
+		return {
+			exitCode: 130,
+			stdout: "",
+			stderr: "Command aborted.",
+		};
+	}
+
+	const cleanEnv: Record<string, string> = {};
+	for (const [key, value] of Object.entries(options.env)) {
+		if (value !== undefined) {
+			cleanEnv[key] = value;
+		}
+	}
+
+	const proc = Bun.spawn([binaryPath, ...args], {
+		cwd: options.cwd,
+		env: cleanEnv,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+
+	let timedOut = false;
+	let aborted = false;
+	let timer: Timer | undefined;
+	let killTimer: Timer | undefined;
+
+	const killProc = (): void => {
+		try {
+			proc.kill("SIGTERM");
+		} catch {
+			// Already exited.
+		}
+		if (killTimer === undefined) {
+			killTimer = setTimeout(() => {
+				try {
+					proc.kill("SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}, 500);
+			killTimer.unref?.();
+		}
+	};
+
+	const onAbort = (): void => {
+		aborted = true;
+		killProc();
+	};
+
+	if (options.signal) {
+		if (options.signal.aborted) {
+			onAbort();
+		} else {
+			options.signal.addEventListener("abort", onAbort, { once: true });
+		}
+	}
+
+	if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+		timer = setTimeout(() => {
+			timedOut = true;
+			killProc();
+		}, options.timeoutMs);
+		timer.unref?.();
+	}
+
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			readStreamWithCallback(proc.stdout, options.onOutput),
+			readStreamWithCallback(proc.stderr, options.onOutput),
+			proc.exited,
+		]);
+
+		if (timedOut) {
+			return {
+				exitCode: exitCode === 0 ? 124 : exitCode,
+				stdout,
+				stderr: stderr
+					? `${stderr}\nCommand timed out after ${options.timeoutMs}ms.`
+					: `Command timed out after ${options.timeoutMs}ms.`,
+			};
+		}
+		if (aborted) {
+			return {
+				exitCode: exitCode === 0 ? 130 : exitCode,
+				stdout,
+				stderr: stderr ? `${stderr}\nCommand aborted.` : "Command aborted.",
+			};
+		}
+		return { exitCode, stdout, stderr };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (killTimer !== undefined) clearTimeout(killTimer);
+		options.signal?.removeEventListener("abort", onAbort);
+	}
+}
+
 /**
  * Default Bun subprocess runner implementing `AgyCommandRunner`.
  */
 export function createBunAgyCommandRunner(): AgyCommandRunner {
 	return {
 		async exec(binaryPath, args, options): Promise<SubprocessResult> {
-			const cleanEnv: Record<string, string> = {};
-			for (const [key, value] of Object.entries(options.env)) {
-				if (value !== undefined) {
-					cleanEnv[key] = value;
-				}
-			}
-
-			const proc = Bun.spawn([binaryPath, ...args], {
-				cwd: options.cwd,
-				env: cleanEnv,
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-
-			let timedOut = false;
-			let aborted = false;
-			let timer: Timer | undefined;
-
-			const killProc = (): void => {
-				try {
-					proc.kill("SIGTERM");
-				} catch {
-					// Already exited.
-				}
-			};
-
-			const onAbort = (): void => {
-				aborted = true;
-				killProc();
-			};
-
-			if (options.signal) {
-				if (options.signal.aborted) {
-					onAbort();
-				} else {
-					options.signal.addEventListener("abort", onAbort, { once: true });
-				}
-			}
-
-			if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
-				timer = setTimeout(() => {
-					timedOut = true;
-					killProc();
-				}, options.timeoutMs);
-			}
-
-			try {
-				const [stdout, stderr, exitCode] = await Promise.all([
-					new Response(proc.stdout).text(),
-					new Response(proc.stderr).text(),
-					proc.exited,
-				]);
-
-				if (timedOut) {
-					return {
-						exitCode: exitCode === 0 ? 124 : exitCode,
-						stdout,
-						stderr: stderr ? `${stderr}\nCommand timed out after ${options.timeoutMs}ms.` : `Command timed out after ${options.timeoutMs}ms.`,
-					};
-				}
-				if (aborted) {
-					return {
-						exitCode: exitCode === 0 ? 130 : exitCode,
-						stdout,
-						stderr: stderr ? `${stderr}\nCommand aborted.` : "Command aborted.",
-					};
-				}
-				return { exitCode, stdout, stderr };
-			} finally {
-				if (timer !== undefined) clearTimeout(timer);
-				options.signal?.removeEventListener("abort", onAbort);
-			}
+			return execBunSubprocess(binaryPath, args, options);
 		},
 	};
 }
@@ -275,9 +364,17 @@ export class ProfileStore {
 			return structuredClone(initial);
 		}
 
-		const raw = fs.readFileSync(this.#configPath, "utf8");
-		const parsed = JSON.parse(raw) as unknown;
-		return this.#normalizeConfig(parsed);
+		try {
+			const raw = fs.readFileSync(this.#configPath, "utf8");
+			const parsed = JSON.parse(raw) as unknown;
+			return this.#normalizeConfig(parsed);
+		} catch (err) {
+			this.#logger?.warn("Failed to load profiles.json; falling back to default configuration", {
+				configPath: this.#configPath,
+				error: err instanceof Error ? redactSecrets(err.message) : String(err),
+			});
+			return structuredClone(this.#createDefaultConfig());
+		}
 	}
 
 	/**
@@ -377,8 +474,11 @@ export class ProfileStore {
 	 */
 	ensureIsolatedDirs(profileId: string): IsolatedProfileDirs {
 		const sanitizedId = validateProfileId(profileId);
+		this.#assertNotSymlink(this.#rootDir);
 		this.#ensureDirectoryMode(this.#rootDir, 0o700);
+		this.#assertNotSymlink(this.#profilesDir);
 		this.#ensureDirectoryMode(this.#profilesDir, 0o700);
+		this.#assertContainedRealPath(fs.realpathSync(this.#rootDir), this.#profilesDir);
 
 		const realProfilesBase = fs.realpathSync(this.#profilesDir);
 		const profileRoot = path.join(this.#profilesDir, sanitizedId);
@@ -406,12 +506,16 @@ export class ProfileStore {
 	 *
 	 * - Always sets `AGY_CLI_DISABLE_AUTO_UPDATE="true"`.
 	 * - `storage: "default"`: preserves real `$HOME` and native keyring untouched.
-	 * - `storage: "isolated"`: preserves real `$HOME` (for host git/ssh/tools), passes
-	 *   `--gemini-dir` and `--app-data-dir`, scrubs cross-profile env vars, and applies
-	 *   Linux keyring/D-Bus isolation.
-	 * - `kind: "gemini-api-key"`: resolves `profile.apiKeyEnvVar` dynamically from parent env.
+	 * - `storage: "isolated"`: preserves real `$HOME` (for host git/ssh/tools), validates
+	 *   isolated directory containment & macOS Keychain safety, passes `--gemini-dir` and
+	 *   `--app-data-dir`, scrubs cross-profile env vars, and applies Linux keyring/D-Bus isolation.
+	 * - `kind: "gemini-api-key"`: scrubs ambient Google API/ADC credentials and resolves
+	 *   `profile.apiKeyEnvVar` dynamically from parent env.
 	 */
-	buildAgyRuntimeEnv(profile: AccountProfile): ProfileEnvBuild {
+	buildAgyRuntimeEnv(
+		profile: AccountProfile,
+		options?: { allowUnsafeMacOsIsolated?: boolean },
+	): ProfileEnvBuild {
 		const env: Record<string, string | undefined> = { ...this.#env };
 		const args: string[] = [];
 		let geminiDir: string | undefined;
@@ -420,6 +524,15 @@ export class ProfileStore {
 
 		if (profile.storage === "isolated") {
 			const sanitizedId = validateProfileId(profile.id);
+			const safety = this.checkMacOsKeychainSafety(profile);
+			if (!safety.safe && options?.allowUnsafeMacOsIsolated !== true) {
+				throw new Error(
+					`Unsafe macOS isolated profile "${sanitizedId}": ${safety.warning ?? "macOS Keychain isolation hazard."} ${safety.recommendation ?? ""}`.trim(),
+				);
+			}
+
+			this.#validateIsolatedDirsContainment(sanitizedId);
+
 			profileHome = path.join(this.#profilesDir, sanitizedId);
 			geminiDir = path.join(profileHome, ".gemini");
 			appDataDir = path.join(geminiDir, "antigravity-cli");
@@ -438,6 +551,8 @@ export class ProfileStore {
 
 		if (profile.kind === "gemini-api-key") {
 			delete env.GEMINI_API_KEY;
+			delete env.GOOGLE_API_KEY;
+			delete env.GOOGLE_APPLICATION_CREDENTIALS;
 			if (profile.apiKeyEnvVar) {
 				this.#assertValidApiKeyEnvVar(profile.apiKeyEnvVar);
 				const resolvedKey = this.#env[profile.apiKeyEnvVar];
@@ -488,6 +603,7 @@ export class ProfileStore {
 
 		if (profile.storage === "isolated") {
 			const sanitizedId = validateProfileId(profile.id);
+			this.#validateIsolatedDirsContainment(sanitizedId);
 			profileHome = path.join(this.#profilesDir, sanitizedId);
 			geminiDir = path.join(profileHome, ".gemini");
 			appDataDir = path.join(geminiDir, "antigravity-cli");
@@ -546,17 +662,34 @@ export class ProfileStore {
 	 */
 	pruneIsolatedArtifacts(profileId: string, maxLogAgeMs = DEFAULT_MAX_LOG_AGE_MS): PruneArtifactsResult {
 		const sanitizedId = validateProfileId(profileId);
-		const profileRoot = path.join(this.#profilesDir, sanitizedId);
-		if (!fs.existsSync(profileRoot) || !fs.existsSync(this.#profilesDir)) {
+		this.#assertNotSymlink(this.#rootDir);
+		const profilesDirStat = this.#lstatIfExists(this.#profilesDir);
+		if (!profilesDirStat) {
 			return { removedLogs: 0, removedLocks: 0 };
 		}
+		this.#assertNotSymlink(this.#profilesDir);
+
+		const profileRoot = path.join(this.#profilesDir, sanitizedId);
+		const profileRootStat = this.#lstatIfExists(profileRoot);
+		if (!profileRootStat) {
+			return { removedLogs: 0, removedLocks: 0 };
+		}
+		this.#assertNotSymlink(profileRoot);
 
 		const realProfilesBase = fs.realpathSync(this.#profilesDir);
-		this.#assertNotSymlink(profileRoot);
 		this.#assertContainedRealPath(realProfilesBase, profileRoot);
 
-		const appDataDir = path.join(profileRoot, ".gemini", "antigravity-cli");
-		if (!fs.existsSync(appDataDir)) {
+		const geminiDir = path.join(profileRoot, ".gemini");
+		const geminiDirStat = this.#lstatIfExists(geminiDir);
+		if (!geminiDirStat) {
+			return { removedLogs: 0, removedLocks: 0 };
+		}
+		this.#assertNotSymlink(geminiDir);
+		this.#assertContainedRealPath(realProfilesBase, geminiDir);
+
+		const appDataDir = path.join(geminiDir, "antigravity-cli");
+		const appDataStat = this.#lstatIfExists(appDataDir);
+		if (!appDataStat) {
 			return { removedLogs: 0, removedLocks: 0 };
 		}
 		this.#assertNotSymlink(appDataDir);
@@ -567,37 +700,45 @@ export class ProfileStore {
 		let removedLocks = 0;
 
 		const logDir = path.join(appDataDir, "log");
-		if (fs.existsSync(logDir) && !fs.lstatSync(logDir).isSymbolicLink()) {
-			this.#assertContainedRealPath(realProfilesBase, logDir);
-			for (const entry of fs.readdirSync(logDir)) {
-				const fullPath = path.join(logDir, entry);
-				const stat = fs.lstatSync(fullPath);
-				if (!stat.isFile() || stat.isSymbolicLink()) continue;
-				if (nowMs - stat.mtimeMs > maxLogAgeMs) {
-					fs.unlinkSync(fullPath);
-					removedLogs += 1;
+		const logDirStat = this.#lstatIfExists(logDir);
+		if (logDirStat) {
+			this.#assertNotSymlink(logDir);
+			if (logDirStat.isDirectory()) {
+				this.#assertContainedRealPath(realProfilesBase, logDir);
+				for (const entry of fs.readdirSync(logDir)) {
+					const fullPath = path.join(logDir, entry);
+					const stat = fs.lstatSync(fullPath);
+					if (!stat.isFile() || stat.isSymbolicLink()) continue;
+					if (nowMs - stat.mtimeMs > maxLogAgeMs) {
+						fs.unlinkSync(fullPath);
+						removedLogs += 1;
+					}
 				}
 			}
 		}
 
 		const presenceDir = path.join(appDataDir, "presence");
-		if (fs.existsSync(presenceDir) && !fs.lstatSync(presenceDir).isSymbolicLink()) {
-			this.#assertContainedRealPath(realProfilesBase, presenceDir);
-			for (const entry of fs.readdirSync(presenceDir)) {
-				if (!entry.endsWith(".lock")) continue;
-				const fullPath = path.join(presenceDir, entry);
-				const stat = fs.lstatSync(fullPath);
-				if (!stat.isFile() || stat.isSymbolicLink()) continue;
+		const presenceDirStat = this.#lstatIfExists(presenceDir);
+		if (presenceDirStat) {
+			this.#assertNotSymlink(presenceDir);
+			if (presenceDirStat.isDirectory()) {
+				this.#assertContainedRealPath(realProfilesBase, presenceDir);
+				for (const entry of fs.readdirSync(presenceDir)) {
+					if (!entry.endsWith(".lock")) continue;
+					const fullPath = path.join(presenceDir, entry);
+					const stat = fs.lstatSync(fullPath);
+					if (!stat.isFile() || stat.isSymbolicLink()) continue;
 
-				const pid = extractPidFromLockFile(entry, fullPath);
-				if (pid !== undefined) {
-					if (!isPidAlive(pid)) {
+					const pid = extractPidFromLockFile(entry, fullPath);
+					if (pid !== undefined) {
+						if (!isPidAlive(pid)) {
+							fs.unlinkSync(fullPath);
+							removedLocks += 1;
+						}
+					} else if (nowMs - stat.mtimeMs > maxLogAgeMs) {
 						fs.unlinkSync(fullPath);
 						removedLocks += 1;
 					}
-				} else if (nowMs - stat.mtimeMs > maxLogAgeMs) {
-					fs.unlinkSync(fullPath);
-					removedLocks += 1;
 				}
 			}
 		}
@@ -636,16 +777,34 @@ export class ProfileStore {
 			this.ensureIsolatedDirs(profile.id);
 		}
 
-		const envBuild = this.buildAgyRuntimeEnv(profile);
+		const envBuild = this.buildAgyRuntimeEnv(profile, {
+			allowUnsafeMacOsIsolated: options.allowUnsafeMacOsIsolated,
+		});
 		const args = ["acp", "--login", ...envBuild.args];
 		assertCompliantAgyArgs(args);
 
-		const runner = options.runner ?? createBunAgyCommandRunner();
-		const res = await runner.exec(options.binaryPath, args, {
-			env: envBuild.env,
-			timeoutMs: options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS,
-			signal: options.signal,
-		});
+		const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
+		const safeOnOutput = options.onOutput
+			? (chunk: string): void => {
+					const redacted = redactSecrets(chunk);
+					if (redacted) {
+						options.onOutput?.(redacted);
+					}
+				}
+			: undefined;
+
+		const res = options.runner
+			? await options.runner.exec(options.binaryPath, args, {
+					env: envBuild.env,
+					timeoutMs,
+					signal: options.signal,
+				})
+			: await execBunSubprocess(options.binaryPath, args, {
+					env: envBuild.env,
+					timeoutMs,
+					signal: options.signal,
+					onOutput: safeOnOutput,
+				});
 
 		return {
 			ok: res.exitCode === 0,
@@ -889,16 +1048,58 @@ export class ProfileStore {
 		fs.chmodSync(dirPath, mode);
 	}
 
-	#assertNotSymlink(targetPath: string): void {
+	#lstatIfExists(targetPath: string): fs.Stats | null {
 		try {
-			const stat = fs.lstatSync(targetPath);
-			if (stat.isSymbolicLink()) {
-				throw new Error(`Security violation blocked: symlink detected at isolated profile path "${targetPath}".`);
-			}
+			return fs.lstatSync(targetPath);
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") return;
+			if (code === "ENOENT") return null;
 			throw err;
+		}
+	}
+
+	#validateIsolatedDirsContainment(sanitizedId: string): void {
+		this.#assertNotSymlink(this.#rootDir);
+		this.#assertNotSymlink(this.#profilesDir);
+
+		const profileRoot = path.join(this.#profilesDir, sanitizedId);
+		const geminiDir = path.join(profileRoot, ".gemini");
+		const appDataDir = path.join(geminiDir, "antigravity-cli");
+		const configDir = path.join(geminiDir, "config");
+		const targets = [profileRoot, geminiDir, appDataDir, configDir];
+
+		for (const target of targets) {
+			this.#assertNotSymlink(target);
+		}
+
+		const resolvedBase = path.resolve(this.#profilesDir);
+		const basePrefix = resolvedBase.endsWith(path.sep) ? resolvedBase : `${resolvedBase}${path.sep}`;
+		for (const target of targets) {
+			const resolvedTarget = path.resolve(target);
+			if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(basePrefix)) {
+				throw new Error(
+					`Security violation blocked: resolved path "${resolvedTarget}" escapes isolated profiles directory "${resolvedBase}".`,
+				);
+			}
+		}
+
+		if (this.#lstatIfExists(this.#profilesDir)) {
+			if (this.#lstatIfExists(this.#rootDir)) {
+				this.#assertContainedRealPath(fs.realpathSync(this.#rootDir), this.#profilesDir);
+			}
+			const realProfilesBase = fs.realpathSync(this.#profilesDir);
+			for (const target of targets) {
+				if (this.#lstatIfExists(target)) {
+					this.#assertContainedRealPath(realProfilesBase, target);
+				}
+			}
+		}
+	}
+
+	#assertNotSymlink(targetPath: string): void {
+		const stat = this.#lstatIfExists(targetPath);
+		if (stat?.isSymbolicLink()) {
+			throw new Error(`Security violation blocked: symlink detected at isolated profile path "${targetPath}".`);
 		}
 	}
 
@@ -914,13 +1115,17 @@ export class ProfileStore {
 
 	#removeIsolatedProfileDir(profileId: string): void {
 		const sanitizedId = validateProfileId(profileId);
-		if (!fs.existsSync(this.#profilesDir)) return;
+		this.#assertNotSymlink(this.#rootDir);
+		const profilesDirStat = this.#lstatIfExists(this.#profilesDir);
+		if (!profilesDirStat) return;
+		this.#assertNotSymlink(this.#profilesDir);
 
 		const profileRoot = path.join(this.#profilesDir, sanitizedId);
-		if (!fs.existsSync(profileRoot)) return;
+		const profileRootStat = this.#lstatIfExists(profileRoot);
+		if (!profileRootStat) return;
+		this.#assertNotSymlink(profileRoot);
 
 		const realProfilesBase = fs.realpathSync(this.#profilesDir);
-		this.#assertNotSymlink(profileRoot);
 		this.#assertContainedRealPath(realProfilesBase, profileRoot);
 
 		fs.rmSync(profileRoot, { recursive: true, force: true });

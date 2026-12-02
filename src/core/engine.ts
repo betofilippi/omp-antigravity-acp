@@ -101,6 +101,9 @@ const DEFAULT_SILENCE_WARNING_MS = 600_000;
 const AUTH_RETRY_WINDOW_MS = 5 * 60 * 1000;
 const MAX_OVERFLOW_HOPS = 2;
 const MAX_DECEPTIVE_BUFFER_CHARS = 1_200;
+const SHUTDOWN_CANCEL_TIMEOUT_MS = 200;
+const SHUTDOWN_HOST_POOL_TIMEOUT_MS = 1_200;
+const MAX_NAMED_MCP_BRIDGES = 32;
 
 const DEFAULT_CLOCK: Clock = { now: () => Date.now() };
 
@@ -126,7 +129,7 @@ export interface EngineAcpClient {
 	sessionResume(params: AcpSessionResumeParams): Promise<AcpSessionInfo>;
 	sessionSetConfigOption(params: AcpSessionSetConfigOptionParams): Promise<AcpConfigOption[]>;
 	sessionSetMode(params: AcpSessionSetModeParams): Promise<void>;
-	sessionPrompt(params: AcpSessionPromptParams): Promise<AcpPromptResult>;
+	sessionPrompt(params: AcpSessionPromptParams & { signal?: AbortSignal }): Promise<AcpPromptResult>;
 	sessionCancel(sessionId: string): Promise<void>;
 	sessionClose(sessionId: string): Promise<void>;
 	close(forceKillMs?: number): Promise<void>;
@@ -196,7 +199,7 @@ export interface AntigravityEngineOptions {
 	providerId: string;
 	apiId: string;
 	binaryPath: string;
-	profileStore: EngineProfileStore;
+	profileStore?: EngineProfileStore;
 	accountRouter: EngineAccountRouter;
 	hostPool: EngineHostPool;
 	modelCatalog: EngineModelCatalog;
@@ -371,6 +374,7 @@ interface LiveSessionCacheEntry {
 
 interface ActiveTurnState {
 	sessionKey: string;
+	isEphemeral: boolean;
 	agySessionId: string;
 	profile: AccountProfile;
 	profileHash: string;
@@ -388,6 +392,8 @@ interface ActiveTurnState {
 	unbindSession: () => void;
 	mcpBridge?: EngineMcpBridge;
 	timer: ParkPausableTimer;
+	turnAbort: AbortController;
+	releaseInFlight: () => void;
 
 	/** Monotonic set of started toolCallIds (native, MCP, permission). Never decremented. */
 	startedToolIds: Set<string>;
@@ -411,6 +417,8 @@ interface ActiveTurnState {
 
 	/** True once the turn has parked at least once (detached from initial retry loop). */
 	everParked: boolean;
+	/** True once AccountRouter.recordSuccess/recordError was called for this turn's selected profile. */
+	routeOutcomeRecorded: boolean;
 	settled: boolean;
 	aborted: boolean;
 }
@@ -600,6 +608,31 @@ function formatDurationMinutes(ms: number): string {
 	return `${mins}m`;
 }
 
+function isFatalSessionOpenError(classified: ClassifiedError): boolean {
+	return (
+		classified.kind === "tos_violation" ||
+		classified.kind === "auth_required" ||
+		classified.kind === "quota_exhausted" ||
+		classified.kind === "rate_limit" ||
+		classified.kind === "aborted"
+	);
+}
+
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+	let timer: Timer | undefined;
+	try {
+		await Promise.race([
+			promise,
+			new Promise<void>(resolve => {
+				timer = setTimeout(resolve, Math.max(1, timeoutMs));
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
+
 // ============================================================================
 // AntigravityEngine
 // ============================================================================
@@ -608,7 +641,6 @@ export class AntigravityEngine {
 	readonly #providerId: string;
 	readonly #apiId: string;
 	readonly #binaryPath: string;
-	readonly #profileStore: EngineProfileStore;
 	readonly #accountRouter: EngineAccountRouter;
 	readonly #hostPool: EngineHostPool;
 	readonly #modelCatalog: EngineModelCatalog;
@@ -626,10 +658,14 @@ export class AntigravityEngine {
 
 	/** Active/parked turn states keyed by `ompSessionId` (concurrent subagent safe). */
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
+	/** Non-parked turns currently starting or executing, keyed by `ompSessionId`. */
+	readonly #inFlightTurns = new Map<string, symbol>();
 	/** Warm ACP sessions currently open on a live client, keyed by `ompSessionId`. */
 	readonly #liveSessions = new Map<string, LiveSessionCacheEntry>();
-	/** Per-session loopback MCP bridges (created lazily only when additive OMP tools exist). */
+	/** Per-session loopback MCP bridges (LRU-ordered, created lazily only when additive OMP tools exist). */
 	readonly #mcpBridges = new Map<string, EngineMcpBridge>();
+	/** Guards idempotent `bridge.stop()` across cleanup and shutdown paths. */
+	readonly #stoppedBridges = new WeakSet<EngineMcpBridge>();
 	/** Last 401 mid-flight retry timestamp per session (1x per 5m guard). */
 	readonly #authRetryTimestamps = new Map<string, number>();
 
@@ -637,7 +673,6 @@ export class AntigravityEngine {
 		this.#providerId = options.providerId;
 		this.#apiId = options.apiId;
 		this.#binaryPath = options.binaryPath;
-		this.#profileStore = options.profileStore;
 		this.#accountRouter = options.accountRouter;
 		this.#hostPool = options.hostPool;
 		this.#modelCatalog = options.modelCatalog;
@@ -680,9 +715,11 @@ export class AntigravityEngine {
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream {
 		const stream = this.#streamFactory();
-		const sessionKey = options?.sessionId?.trim() || `ephemeral_${crypto.randomUUID()}`;
+		const trimmedSessionId = options?.sessionId?.trim();
+		const isEphemeral = !trimmedSessionId;
+		const sessionKey = trimmedSessionId || `ephemeral_${crypto.randomUUID()}`;
 
-		void this.#runStream(stream, sessionKey, model, context, options).catch(err => {
+		void this.#runStream(stream, sessionKey, isEphemeral, model, context, options).catch(err => {
 			this.#logger?.error("Unhandled AntigravityEngine error", {
 				sessionId: sessionKey,
 				error: err instanceof Error ? redactSecrets(err.message) : String(err),
@@ -703,9 +740,20 @@ export class AntigravityEngine {
 
 	async shutdown(): Promise<void> {
 		const cancelTasks: Promise<void>[] = [];
+		const shutdownErr: ClassifiedError = {
+			kind: "aborted",
+			status: 499,
+			code: "SHUTDOWN",
+			message: "Antigravity engine shut down.",
+			retryable: false,
+			rotatable: false,
+		};
 
 		for (const state of this.#activeTurns.values()) {
 			state.aborted = true;
+			if (!state.turnAbort.signal.aborted) {
+				state.turnAbort.abort();
+			}
 			state.timer.dispose();
 			state.detachStepAbort?.();
 			state.unbindSession();
@@ -715,35 +763,41 @@ export class AntigravityEngine {
 			state.pendingMcpCalls.clear();
 			state.queuedMcpCalls.length = 0;
 			if (!state.settled) {
+				this.#recordTurnErrorOnce(state, shutdownErr);
 				cancelTasks.push(state.lease.client.sessionCancel(state.agySessionId).catch(() => {}));
 			}
 			if (state.writer && !state.writer.finished) {
-				state.writer.fail(
-					{
-						kind: "aborted",
-						status: 499,
-						code: "SHUTDOWN",
-						message: "Antigravity engine shut down.",
-						retryable: false,
-						rotatable: false,
-					},
-					true,
-				);
+				state.writer.fail(shutdownErr, true);
 			}
+			state.settled = true;
 			this.#releaseLeaseOnce(state);
+			state.releaseInFlight();
 			state.stepGate.resolve("settled");
 		}
 		this.#activeTurns.clear();
+		this.#inFlightTurns.clear();
 		this.#liveSessions.clear();
 
 		const bridgeStops: Promise<void>[] = [];
 		for (const bridge of this.#mcpBridges.values()) {
-			bridgeStops.push(bridge.stop().catch(() => {}));
+			if (!this.#stoppedBridges.has(bridge)) {
+				this.#stoppedBridges.add(bridge);
+				bridgeStops.push(bridge.stop().catch(() => {}));
+			}
 		}
 		this.#mcpBridges.clear();
 
-		await Promise.allSettled([...cancelTasks, ...bridgeStops]);
-		await this.#hostPool.shutdownAll();
+		const boundedCancels =
+			cancelTasks.length > 0
+				? raceWithTimeout(Promise.allSettled(cancelTasks), SHUTDOWN_CANCEL_TIMEOUT_MS)
+				: Promise.resolve();
+		const boundedBridges =
+			bridgeStops.length > 0
+				? raceWithTimeout(Promise.allSettled(bridgeStops), SHUTDOWN_CANCEL_TIMEOUT_MS)
+				: Promise.resolve();
+
+		await Promise.allSettled([boundedCancels, boundedBridges]);
+		await this.#hostPool.shutdownAll(SHUTDOWN_HOST_POOL_TIMEOUT_MS);
 	}
 
 	// ============================================================================
@@ -753,6 +807,7 @@ export class AntigravityEngine {
 	async #runStream(
 		stream: AssistantMessageEventStream,
 		sessionKey: string,
+		isEphemeral: boolean,
 		model: OmpModel,
 		context: OmpContext,
 		options?: SimpleStreamOptions,
@@ -785,93 +840,139 @@ export class AntigravityEngine {
 			return;
 		}
 
-		// 2. Check parked MCP tool re-entry (including ≤6ms single-use parked-outcome cache!).
+		// 2. Reject overlapping non-parked turns on the same sessionKey instead of clobbering #activeTurns.
 		const existingTurn = this.#activeTurns.get(sessionKey);
-		if (existingTurn && existingTurn.writer === null) {
-			const trailingResults = extractTrailingToolResults(context);
-			const matchesParked = trailingResults.some(
-				res =>
-					existingTurn.pendingMcpCalls.has(res.toolCallId) ||
-					existingTurn.emittedMcpCallIds.has(res.toolCallId),
-			);
+		const hasOverlappingActiveTurn =
+			this.#inFlightTurns.has(sessionKey) ||
+			(existingTurn !== undefined &&
+				!existingTurn.settled &&
+				!existingTurn.aborted &&
+				existingTurn.writer !== null);
 
-			if (matchesParked) {
-				await this.#resumeParkedTurn(existingTurn, stream, model, trailingResults, signal);
+		if (hasOverlappingActiveTurn) {
+			const writer = new StepWriter({
+				stream,
+				model,
+				stepDisplay: this.#stepDisplay,
+				clock: this.#clock,
+			});
+			writer.fail({
+				kind: "protocol_error",
+				status: 409,
+				code: "CONCURRENT_TURN_IN_FLIGHT",
+				message: `Another Antigravity turn is already active for session "${sessionKey}".`,
+				retryable: false,
+				rotatable: false,
+			});
+			return;
+		}
+
+		const turnToken = Symbol(sessionKey);
+		this.#inFlightTurns.set(sessionKey, turnToken);
+		const releaseInFlight = (): void => {
+			if (this.#inFlightTurns.get(sessionKey) === turnToken) {
+				this.#inFlightTurns.delete(sessionKey);
+			}
+		};
+
+		try {
+			// 3. Check parked MCP tool re-entry (including ≤6ms single-use parked-outcome cache!).
+			if (existingTurn && existingTurn.writer === null) {
+				const trailingResults = extractTrailingToolResults(context);
+				const matchesParked = trailingResults.some(
+					res =>
+						existingTurn.pendingMcpCalls.has(res.toolCallId) ||
+						existingTurn.emittedMcpCallIds.has(res.toolCallId),
+				);
+
+				if (matchesParked) {
+					await this.#resumeParkedTurn(
+						existingTurn,
+						stream,
+						model,
+						trailingResults,
+						releaseInFlight,
+						signal,
+					);
+					return;
+				}
+
+				// New non-matching turn replaces stale parked turn cleanly.
+				await this.#abandonParkedTurn(existingTurn, "Replaced by a new user turn.");
+			}
+
+			// 4. Check OMP developer reminder-only follow-ups (zero ACP round-trip, zero empty-stop loop!).
+			const precheck = buildCompliantTurnPrompt({
+				context,
+				providerId: this.#providerId,
+				isResumedSession: true,
+			});
+			if (precheck.isDeveloperReminderOnly) {
+				const writer = new StepWriter({
+					stream,
+					model,
+					stepDisplay: this.#stepDisplay,
+					clock: this.#clock,
+				});
+				releaseInFlight();
+				writer.text(precheck.reminderNotice || DEVELOPER_REMINDER_NOTICE);
+				writer.finish("stop");
 				return;
 			}
 
-			// New non-matching turn replaces stale parked turn cleanly.
-			await this.#abandonParkedTurn(existingTurn, "Replaced by a new user turn.");
-		}
+			// 5. Restore sticky profile binding from durable SessionStore (survives omp -c restarts).
+			const cwd = options?.cwd ?? process.cwd();
+			const persistedBinding = this.#sessionStore.get(sessionKey);
+			if (persistedBinding) {
+				this.#accountRouter.restoreStickyBinding(sessionKey, persistedBinding.profileHash);
+			}
 
-		// 3. Check OMP developer reminder-only follow-ups (zero ACP round-trip, zero empty-stop loop!).
-		const precheck = buildCompliantTurnPrompt({
-			context,
-			providerId: this.#providerId,
-			isResumedSession: true,
-		});
-		if (precheck.isDeveloperReminderOnly) {
-			const writer = new StepWriter({
+			// 6. Route profile selection.
+			const routeRequest: RouteRequest = {
+				sessionId: sessionKey,
+				cwd,
+				modelId: modelSpec.baseId,
+				modelFamily: modelSpec.family,
+				agentRole: options?.agentRole,
+				taskDepth: options?.taskDepth,
+			};
+			const initialRoute = await this.#accountRouter.selectProfile(routeRequest);
+			if (!initialRoute.ok) {
+				const writer = new StepWriter({
+					stream,
+					model,
+					stepDisplay: this.#stepDisplay,
+					clock: this.#clock,
+				});
+				releaseInFlight();
+				writer.fail(routeFailureToClassifiedError(initialRoute));
+				return;
+			}
+
+			// 7. Execute turn with strict zero-replay / 1x bounded 401 / pre-output overflow guards.
+			await this.#executeRoutedTurn({
 				stream,
+				sessionKey,
+				isEphemeral,
 				model,
-				stepDisplay: this.#stepDisplay,
-				clock: this.#clock,
+				modelSpec,
+				context,
+				options,
+				cwd,
+				routeRequest,
+				initialRoute,
+				persistedBinding,
+				releaseInFlight,
 			});
-			writer.text(precheck.reminderNotice || DEVELOPER_REMINDER_NOTICE);
-			writer.finish("stop");
-			return;
+		} finally {
+			releaseInFlight();
 		}
-
-		// 4. Restore sticky profile binding from durable SessionStore (survives omp -c restarts).
-		const cwd = options?.cwd ?? process.cwd();
-		const persistedBinding = this.#sessionStore.get(sessionKey);
-		if (persistedBinding) {
-			this.#accountRouter.restoreStickyBinding(sessionKey, persistedBinding.profileHash);
-		}
-
-		// 5. Route profile selection.
-		const routeRequest: RouteRequest = {
-			sessionId: sessionKey,
-			cwd,
-			modelId: modelSpec.baseId,
-			modelFamily: modelSpec.family,
-			agentRole: options?.agentRole,
-			taskDepth: options?.taskDepth,
-		};
-		const initialRoute = await this.#accountRouter.selectProfile(routeRequest);
-		if (!initialRoute.ok) {
-			const writer = new StepWriter({
-				stream,
-				model,
-				stepDisplay: this.#stepDisplay,
-				clock: this.#clock,
-			});
-			writer.fail(routeFailureToClassifiedError(initialRoute));
-			return;
-		}
-
-		if (initialRoute.notifyUser && initialRoute.reason === "overflow") {
-			this.#notifyOverflow(initialRoute);
-		}
-
-		// 6. Execute turn with strict zero-replay / 1x bounded 401 / pre-output overflow guards.
-		await this.#executeRoutedTurn({
-			stream,
-			sessionKey,
-			model,
-			modelSpec,
-			context,
-			options,
-			cwd,
-			routeRequest,
-			initialRoute,
-			persistedBinding,
-		});
 	}
 
 	async #executeRoutedTurn(params: {
 		stream: AssistantMessageEventStream;
 		sessionKey: string;
+		isEphemeral: boolean;
 		model: OmpModel;
 		modelSpec: ResolvedAgyModelSpec;
 		context: OmpContext;
@@ -880,10 +981,12 @@ export class AntigravityEngine {
 		routeRequest: RouteRequest;
 		initialRoute: RouteDecision;
 		persistedBinding?: SessionBindingRecord;
+		releaseInFlight: () => void;
 	}): Promise<void> {
 		const {
 			stream,
 			sessionKey,
+			isEphemeral,
 			model,
 			modelSpec,
 			context,
@@ -891,22 +994,19 @@ export class AntigravityEngine {
 			cwd,
 			routeRequest,
 			persistedBinding,
+			releaseInFlight,
 		} = params;
 		const signal = options?.signal;
 		const desiredMode: AgySessionMode | undefined = options?.sessionMode ?? options?.approvalMode;
 
-		// Filter additive OMP tools (ToS §6(b): native agy core tools are ALWAYS excluded).
-		const additiveTools = filterAdditiveOmpTools(context.tools ?? []);
-		let mcpBridge: EngineMcpBridge | undefined;
-		let mcpServers: AcpMcpServerSpec[] = [];
-		if (additiveTools.length > 0) {
-			mcpBridge = await this.#ensureMcpBridge(sessionKey, additiveTools);
-			mcpServers = [mcpBridge.getAcpServerSpec()];
-		}
-
 		let currentRoute = params.initialRoute;
 		let overflowHops = 0;
 		let authRetriedThisTurn = false;
+		let routeRecorded = false;
+		let handedOffToParked = false;
+		let mcpBridge: EngineMcpBridge | undefined;
+		let activeState: ActiveTurnState | undefined;
+
 		let writer = new StepWriter({
 			stream,
 			model,
@@ -915,309 +1015,438 @@ export class AntigravityEngine {
 			clock: this.#clock,
 		});
 
-		while (true) {
-			if (signal?.aborted) {
-				writer.fail(
-					{
+		const recordCurrentRouteError = (error: ClassifiedError): void => {
+			if (routeRecorded) return;
+			routeRecorded = true;
+			if (activeState) {
+				activeState.routeOutcomeRecorded = true;
+			}
+			this.#accountRouter.recordError(
+				currentRoute.profile.id,
+				error,
+				modelSpec.family,
+				modelSpec.baseId,
+			);
+		};
+
+		try {
+			if (currentRoute.notifyUser && currentRoute.reason === "overflow") {
+				this.#notifyOverflow(currentRoute);
+			}
+
+			// Filter additive OMP tools (ToS §6(b): native agy core tools are ALWAYS excluded).
+			const additiveTools = filterAdditiveOmpTools(context.tools ?? []);
+			let mcpServers: AcpMcpServerSpec[] = [];
+			if (additiveTools.length > 0) {
+				try {
+					mcpBridge = await this.#ensureMcpBridge(sessionKey, additiveTools, isEphemeral);
+					mcpServers = [mcpBridge.getAcpServerSpec()];
+				} catch (bridgeErr) {
+					const classified: ClassifiedError = {
+						kind: "transport_error",
+						status: 500,
+						code: "MCP_BRIDGE_START_FAILED",
+						message:
+							bridgeErr instanceof Error
+								? redactSecrets(bridgeErr.message)
+								: String(bridgeErr),
+						retryable: false,
+						rotatable: false,
+					};
+					recordCurrentRouteError(classified);
+					releaseInFlight();
+					writer.fail(classified);
+					return;
+				}
+			}
+
+			while (true) {
+				if (signal?.aborted) {
+					const abortedErr: ClassifiedError = {
 						kind: "aborted",
 						status: 499,
 						code: "ABORTED",
 						message: "Turn aborted.",
 						retryable: false,
 						rotatable: false,
-					},
-					true,
-				);
-				return;
-			}
+					};
+					recordCurrentRouteError(abortedErr);
+					releaseInFlight();
+					writer.fail(abortedErr, true);
+					return;
+				}
 
-			// Refresh writer billingClass if we hopped to a different billing class BEFORE any output.
-			if (!writer.started) {
-				writer = new StepWriter({
-					stream,
-					model,
-					stepDisplay: this.#stepDisplay,
-					billingClass: currentRoute.profile.billingClass,
-					clock: this.#clock,
-				});
-			}
-
-			let lease: EngineHostLease | undefined;
-			let activeState: ActiveTurnState | undefined;
-
-			try {
-				lease = await this.#hostPool.acquire({
-					profile: currentRoute.profile,
-					cwd,
-					ompSessionId: sessionKey,
-					useHttpMcp: mcpServers.length > 0,
-					signal,
-				});
-
-				const opened = await this.#openOrResumeAcpSession({
-					sessionKey,
-					client: lease.client,
-					profile: currentRoute.profile,
-					cwd,
-					modelSpec,
-					desiredMode,
-					mcpServers,
-					extraDirectories: options?.extraDirectories,
-					persistedBinding:
-						overflowHops === 0 && persistedBinding?.profileId === currentRoute.profile.id
-							? persistedBinding
-							: undefined,
-				});
-
-				const builtPrompt = buildCompliantTurnPrompt({
-					context,
-					providerId: this.#providerId,
-					isResumedSession: opened.isResumedSession,
-					lastSyncedTurnHash: opened.isResumedSession ? persistedBinding?.lastSyncedTurnHash : undefined,
-					lastCompactionHash: opened.isResumedSession ? persistedBinding?.lastCompactionHash : undefined,
-				});
-
-				if (builtPrompt.blocks.length === 0) {
-					lease.release();
-					writer.fail({
-						kind: "protocol_error",
-						status: 400,
-						code: "EMPTY_PROMPT",
-						message: "No user prompt content available to send to Antigravity ACP.",
-						retryable: false,
-						rotatable: false,
+				// Refresh writer billingClass if we hopped to a different billing class BEFORE any output.
+				if (!writer.started) {
+					writer = new StepWriter({
+						stream,
+						model,
+						stepDisplay: this.#stepDisplay,
+						billingClass: currentRoute.profile.billingClass,
+						clock: this.#clock,
 					});
-					return;
 				}
 
-				const state = this.#createTurnState({
-					sessionKey,
-					agySessionId: opened.sessionInfo.sessionId,
-					route: currentRoute,
-					modelSpec,
-					effectiveMode: opened.effectiveMode ?? desiredMode,
-					approvalMode: options?.approvalMode,
-					cwd,
-					syncedTurnHash: builtPrompt.syncedTurnHash,
-					compactionHash: builtPrompt.compactionHash,
-					lease,
-					mcpBridge,
-					writer,
-				});
-				activeState = state;
-				this.#activeTurns.set(sessionKey, state);
+				let lease: EngineHostLease | undefined;
+				activeState = undefined;
 
-				// Bind session callbacks right before session/prompt (ignores session/load history replay).
-				state.unbindSession = lease.bindSession(state.agySessionId, this.#createSessionHandlers(state));
-				this.#attachStepAbort(state, signal);
+				try {
+					lease = await this.#hostPool.acquire({
+						profile: currentRoute.profile,
+						cwd,
+						ompSessionId: sessionKey,
+						useHttpMcp: mcpServers.length > 0,
+						signal,
+					});
 
-				// Dispatch prompt; attach single settlement hook so parked turns never lose outcomes!
-				const promptPromise = lease.client.sessionPrompt({
-					sessionId: state.agySessionId,
-					prompt: builtPrompt.blocks,
-				});
+					const opened = await this.#openOrResumeAcpSession({
+						sessionKey,
+						client: lease.client,
+						profile: currentRoute.profile,
+						cwd,
+						modelSpec,
+						desiredMode,
+						mcpServers,
+						extraDirectories: options?.extraDirectories,
+						persistedBinding:
+							overflowHops === 0 && persistedBinding?.profileId === currentRoute.profile.id
+								? persistedBinding
+								: undefined,
+					});
 
-				const initialOutcome = Promise.withResolvers<
-					{ kind: "parked" } | { kind: "already_settled" } | { kind: "settled"; outcome: PromptOutcome }
-				>();
+					const builtPrompt = buildCompliantTurnPrompt({
+						context,
+						providerId: this.#providerId,
+						isResumedSession: opened.isResumedSession,
+						lastSyncedTurnHash: opened.isResumedSession ? persistedBinding?.lastSyncedTurnHash : undefined,
+						lastCompactionHash: opened.isResumedSession ? persistedBinding?.lastCompactionHash : undefined,
+					});
 
-				void promptPromise.then(
-					result => {
-						const outcome: PromptOutcome = { kind: "result", result };
-						if (state.everParked) {
-							this.#handleDetachedPromptSettlement(state, outcome);
-						} else {
-							initialOutcome.resolve({ kind: "settled", outcome });
-						}
-					},
-					error => {
-						const outcome: PromptOutcome = { kind: "error", error };
-						if (state.everParked) {
-							this.#handleDetachedPromptSettlement(state, outcome);
-						} else {
-							initialOutcome.resolve({ kind: "settled", outcome });
-						}
-					},
-				);
-
-				void state.stepGate.promise.then(gate => {
-					if (gate === "parked") {
-						initialOutcome.resolve({ kind: "parked" });
-					} else {
-						initialOutcome.resolve({ kind: "already_settled" });
+					if (builtPrompt.blocks.length === 0) {
+						lease.release();
+						const emptyPromptErr: ClassifiedError = {
+							kind: "protocol_error",
+							status: 400,
+							code: "EMPTY_PROMPT",
+							message: "No user prompt content available to send to Antigravity ACP.",
+							retryable: false,
+							rotatable: false,
+						};
+						recordCurrentRouteError(emptyPromptErr);
+						releaseInFlight();
+						writer.fail(emptyPromptErr);
+						return;
 					}
-				});
 
-				const turnStepResult = await initialOutcome.promise;
+					const state = this.#createTurnState({
+						sessionKey,
+						isEphemeral,
+						agySessionId: opened.sessionInfo.sessionId,
+						route: currentRoute,
+						modelSpec,
+						effectiveMode: opened.effectiveMode ?? desiredMode,
+						approvalMode: options?.approvalMode,
+						cwd,
+						syncedTurnHash: builtPrompt.syncedTurnHash,
+						compactionHash: builtPrompt.compactionHash,
+						lease,
+						mcpBridge,
+						writer,
+						releaseInFlight,
+					});
+					activeState = state;
+					this.#activeTurns.set(sessionKey, state);
 
-				// If an additive MCP tool parked the turn, step 1 is already finished with `toolUse`!
-				if (turnStepResult.kind === "parked") {
-					return;
-				}
+					// Bind session callbacks right before session/prompt (ignores session/load history replay).
+					state.unbindSession = lease.bindSession(state.agySessionId, this.#createSessionHandlers(state));
+					this.#attachStepAbort(state, signal);
+					if (state.aborted || state.settled) {
+						routeRecorded = state.routeOutcomeRecorded;
+						return;
+					}
 
-				// If abort or inactivity timeout already finalized this step, exit immediately.
-				if (turnStepResult.kind === "already_settled" || state.aborted || state.settled) {
-					this.#cleanupCompletedState(state, { keepLiveSession: state.aborted });
-					return;
-				}
+					// Dispatch prompt with per-turn AbortSignal so cancelled/timed-out turns never leak RPCs!
+					const promptPromise = lease.client.sessionPrompt({
+						sessionId: state.agySessionId,
+						prompt: builtPrompt.blocks,
+						signal: state.turnAbort.signal,
+					});
 
-				// Evaluate prompt outcome (normal completion vs deceptive end_turn vs RPC error).
-				const resolved = this.#evaluateOutcome(state, turnStepResult.outcome);
+					const initialOutcome = Promise.withResolvers<
+						{ kind: "parked" } | { kind: "already_settled" } | { kind: "settled"; outcome: PromptOutcome }
+					>();
 
-				if (resolved.kind === "success") {
-					this.#finalizeSuccess(state, resolved.result);
-					return;
-				}
+					void promptPromise.then(
+						result => {
+							const outcome: PromptOutcome = { kind: "result", result };
+							if (state.everParked) {
+								this.#handleDetachedPromptSettlement(state, outcome);
+							} else {
+								initialOutcome.resolve({ kind: "settled", outcome });
+							}
+						},
+						error => {
+							const outcome: PromptOutcome = { kind: "error", error };
+							if (state.everParked) {
+								this.#handleDetachedPromptSettlement(state, outcome);
+							} else {
+								initialOutcome.resolve({ kind: "settled", outcome });
+							}
+						},
+					);
 
-				if (resolved.kind === "aborted") {
-					this.#finalizeAbort(state, resolved.error);
-					return;
-				}
+					void state.stepGate.promise.then(gate => {
+						if (gate === "parked") {
+							initialOutcome.resolve({ kind: "parked" });
+						} else {
+							initialOutcome.resolve({ kind: "already_settled" });
+						}
+					});
 
-				// Error path (either RPC error or deceptive end_turn notice):
-				const classified = resolved.error;
-				const toolsStartedCount = state.startedToolIds.size;
-				const canSafelyRetry =
-					toolsStartedCount === 0 && !writer.hasVisibleOutput && !state.aborted && !signal?.aborted;
+					const turnStepResult = await initialOutcome.promise;
 
-				// 1. Bounded 1x mid-flight 401 retry per 5m per session ONLY when toolsStartedCount === 0!
-				if (classified.kind === "auth_required" && canSafelyRetry && !authRetriedThisTurn) {
-					const nowMs = this.#clock.now();
-					const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
-					if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
-						authRetriedThisTurn = true;
-						this.#authRetryTimestamps.set(sessionKey, nowMs);
-						this.#logger?.info("Attempting bounded 1x mid-flight ACP re-authentication", {
-							sessionId: sessionKey,
-							profileId: currentRoute.profile.id,
-						});
-						try {
-							await lease.client.authenticate(currentRoute.profile.authMethod);
-							this.#cleanupCompletedState(state, { keepLiveSession: true });
-							continue;
-						} catch (reauthErr) {
-							this.#logger?.warn("Mid-flight ACP re-authentication failed", {
+					// If an additive MCP tool parked the turn, step 1 is already finished with `toolUse`!
+					if (turnStepResult.kind === "parked") {
+						handedOffToParked = true;
+						return;
+					}
+
+					// If abort or inactivity timeout already finalized this step, exit immediately.
+					if (turnStepResult.kind === "already_settled" || state.aborted || state.settled) {
+						if (!state.routeOutcomeRecorded) {
+							this.#recordTurnErrorOnce(state, {
+								kind: state.aborted ? "aborted" : "protocol_error",
+								status: state.aborted ? 499 : 500,
+								code: state.aborted ? "ABORTED" : "SETTLED_EARLY",
+								message: state.aborted ? "Turn aborted." : "Turn settled unexpectedly.",
+								retryable: false,
+								rotatable: false,
+							});
+						}
+						routeRecorded = true;
+						this.#cleanupCompletedState(state, { keepLiveSession: state.aborted });
+						return;
+					}
+
+					// Evaluate prompt outcome (normal completion vs deceptive end_turn vs RPC error).
+					const resolved = this.#evaluateOutcome(state, turnStepResult.outcome);
+
+					if (resolved.kind === "success") {
+						routeRecorded = true;
+						this.#finalizeSuccess(state, resolved.result);
+						return;
+					}
+
+					if (resolved.kind === "aborted") {
+						routeRecorded = true;
+						this.#finalizeAbort(state, resolved.error);
+						return;
+					}
+
+					// Error path (either RPC error or deceptive end_turn notice):
+					const classified = resolved.error;
+					const toolsStartedCount = state.startedToolIds.size;
+					const canSafelyRetry =
+						toolsStartedCount === 0 && !writer.hasVisibleOutput && !state.aborted && !signal?.aborted;
+
+					// 1. Bounded 1x mid-flight 401 retry per 5m per session ONLY when toolsStartedCount === 0!
+					if (classified.kind === "auth_required" && canSafelyRetry && !authRetriedThisTurn) {
+						const nowMs = this.#clock.now();
+						const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
+						if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
+							authRetriedThisTurn = true;
+							this.#authRetryTimestamps.set(sessionKey, nowMs);
+							this.#logger?.info("Attempting bounded 1x mid-flight ACP re-authentication", {
 								sessionId: sessionKey,
 								profileId: currentRoute.profile.id,
-								error: reauthErr instanceof Error ? redactSecrets(reauthErr.message) : String(reauthErr),
-							});
-						}
-					}
-				}
-
-				// 2. Record error in AccountRouter (ToS non-rotatable, 401 auth_required, 429 cooldown).
-				this.#accountRouter.recordError(
-					currentRoute.profile.id,
-					classified,
-					modelSpec.family,
-					modelSpec.baseId,
-				);
-
-				if (classified.kind === "tos_violation") {
-					this.#onNotice?.("error", classified.message, {
-						code: classified.code,
-						status: classified.status,
-						profileId: currentRoute.profile.id,
-					});
-					this.#finalizeError(state, classified);
-					return;
-				}
-
-				// 3. Explicit opt-in overflow on rotatable 429 ONLY BEFORE any tool/output!
-				if (classified.rotatable && canSafelyRetry && overflowHops < MAX_OVERFLOW_HOPS) {
-					this.#cleanupCompletedState(state);
-					const nextRoute = await this.#accountRouter.selectProfile(routeRequest);
-					if (nextRoute.ok && nextRoute.profile.id !== currentRoute.profile.id) {
-						overflowHops += 1;
-						currentRoute = nextRoute;
-						if (nextRoute.notifyUser) {
-							this.#notifyOverflow(nextRoute);
-						}
-						continue;
-					}
-					// No overflow target available: fail immediately with the classified 429 error.
-					state.settled = true;
-					writer.fail(classified, false, this.#buildPayload(state));
-					return;
-				}
-
-				// 4. Non-retryable or post-tool/post-output error: fail immediately (ZERO replay!).
-				this.#finalizeError(state, classified);
-				return;
-			} catch (err) {
-				// Pre-prompt setup failure (acquire, sessionNew/Resume, applySessionConfig).
-				if (activeState) {
-					this.#cleanupCompletedState(activeState);
-				} else {
-					lease?.release();
-				}
-
-				const classified = classifyEngineError(err, this.#clock.now());
-				if (classified.kind === "aborted" || signal?.aborted) {
-					writer.fail(classified, true);
-					return;
-				}
-
-				const canRetryPrePrompt = !writer.hasVisibleOutput && !signal?.aborted;
-
-				// Bounded 1x 401 retry even during sessionNew/sessionResume if no tools started!
-				if (classified.kind === "auth_required" && canRetryPrePrompt && !authRetriedThisTurn) {
-					const nowMs = this.#clock.now();
-					const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
-					if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
-						authRetriedThisTurn = true;
-						this.#authRetryTimestamps.set(sessionKey, nowMs);
-						try {
-							const retryLease = await this.#hostPool.acquire({
-								profile: currentRoute.profile,
-								cwd,
-								ompSessionId: sessionKey,
-								useHttpMcp: mcpServers.length > 0,
-								signal,
 							});
 							try {
-								await retryLease.client.authenticate(currentRoute.profile.authMethod);
-							} finally {
-								retryLease.release();
+								await lease.client.authenticate(currentRoute.profile.authMethod);
+								this.#cleanupCompletedState(state, { keepLiveSession: true, keepTurnSlot: true });
+								activeState = undefined;
+								continue;
+							} catch (reauthErr) {
+								this.#logger?.warn("Mid-flight ACP re-authentication failed", {
+									sessionId: sessionKey,
+									profileId: currentRoute.profile.id,
+									error: reauthErr instanceof Error ? redactSecrets(reauthErr.message) : String(reauthErr),
+								});
 							}
-							continue;
-						} catch {
-							// Fall through to fail cleanly.
 						}
 					}
-				}
 
-				this.#accountRouter.recordError(
-					currentRoute.profile.id,
-					classified,
-					modelSpec.family,
-					modelSpec.baseId,
-				);
+					// 2. Record error in AccountRouter (ToS non-rotatable, 401 auth_required, 429 cooldown).
+					this.#recordTurnErrorOnce(state, classified);
+					routeRecorded = true;
 
-				if (classified.kind === "tos_violation") {
-					this.#onNotice?.("error", classified.message, {
-						code: classified.code,
-						status: classified.status,
-						profileId: currentRoute.profile.id,
-					});
+					if (classified.kind === "tos_violation") {
+						this.#onNotice?.("error", classified.message, {
+							code: classified.code,
+							status: classified.status,
+							profileId: currentRoute.profile.id,
+						});
+						this.#finalizeError(state, classified);
+						return;
+					}
+
+					// 3. Explicit opt-in overflow on rotatable 429 ONLY BEFORE any tool/output!
+					if (classified.rotatable && canSafelyRetry && overflowHops < MAX_OVERFLOW_HOPS) {
+						this.#cleanupCompletedState(state, { keepTurnSlot: true });
+						const nextRoute = await this.#accountRouter.selectProfile(routeRequest);
+						if (nextRoute.ok && nextRoute.profile.id !== currentRoute.profile.id) {
+							overflowHops += 1;
+							currentRoute = nextRoute;
+							routeRecorded = false;
+							activeState = undefined;
+							if (nextRoute.notifyUser) {
+								this.#notifyOverflow(nextRoute);
+							}
+							continue;
+						}
+						if (nextRoute.ok) {
+							this.#accountRouter.recordError(
+								nextRoute.profile.id,
+								{
+									kind: "protocol_error",
+									status: classified.status,
+									code: "OVERFLOW_TARGET_UNCHANGED",
+									message: classified.message,
+									retryable: false,
+									rotatable: false,
+								},
+								modelSpec.family,
+								modelSpec.baseId,
+							);
+						}
+						// No overflow target available: fail immediately with the classified 429 error.
+						state.settled = true;
+						releaseInFlight();
+						writer.fail(classified, false, this.#buildPayload(state));
+						return;
+					}
+
+					// 4. Non-retryable or post-tool/post-output error: fail immediately (ZERO replay!).
+					this.#finalizeError(state, classified);
+					return;
+				} catch (err) {
+					// Pre-prompt setup failure (acquire, sessionNew/Resume, applySessionConfig).
+					if (activeState) {
+						this.#cleanupCompletedState(activeState, { keepTurnSlot: true });
+					} else {
+						lease?.release();
+					}
+
+					const classified = classifyEngineError(err, this.#clock.now());
+					if (classified.kind === "aborted" || signal?.aborted) {
+						const abortedErr: ClassifiedError =
+							classified.kind === "aborted"
+								? classified
+								: {
+										kind: "aborted",
+										status: 499,
+										code: "ABORTED",
+										message: "Turn aborted.",
+										retryable: false,
+										rotatable: false,
+									};
+						recordCurrentRouteError(abortedErr);
+						releaseInFlight();
+						writer.fail(abortedErr, true);
+						return;
+					}
+
+					const canRetryPrePrompt = !writer.hasVisibleOutput && !signal?.aborted;
+
+					// Bounded 1x 401 retry even during sessionNew/sessionResume if no tools started!
+					if (classified.kind === "auth_required" && canRetryPrePrompt && !authRetriedThisTurn) {
+						const nowMs = this.#clock.now();
+						const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
+						if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
+							authRetriedThisTurn = true;
+							this.#authRetryTimestamps.set(sessionKey, nowMs);
+							try {
+								const retryLease = await this.#hostPool.acquire({
+									profile: currentRoute.profile,
+									cwd,
+									ompSessionId: sessionKey,
+									useHttpMcp: mcpServers.length > 0,
+									signal,
+								});
+								try {
+									await retryLease.client.authenticate(currentRoute.profile.authMethod);
+								} finally {
+									retryLease.release();
+								}
+								activeState = undefined;
+								continue;
+							} catch {
+								// Fall through to fail cleanly.
+							}
+						}
+					}
+
+					recordCurrentRouteError(classified);
+
+					if (classified.kind === "tos_violation") {
+						this.#onNotice?.("error", classified.message, {
+							code: classified.code,
+							status: classified.status,
+							profileId: currentRoute.profile.id,
+						});
+						releaseInFlight();
+						writer.fail(classified);
+						return;
+					}
+
+					if (classified.rotatable && canRetryPrePrompt && overflowHops < MAX_OVERFLOW_HOPS) {
+						const nextRoute = await this.#accountRouter.selectProfile(routeRequest);
+						if (nextRoute.ok && nextRoute.profile.id !== currentRoute.profile.id) {
+							overflowHops += 1;
+							currentRoute = nextRoute;
+							routeRecorded = false;
+							activeState = undefined;
+							if (nextRoute.notifyUser) {
+								this.#notifyOverflow(nextRoute);
+							}
+							continue;
+						}
+						if (nextRoute.ok) {
+							this.#accountRouter.recordError(
+								nextRoute.profile.id,
+								{
+									kind: "protocol_error",
+									status: classified.status,
+									code: "OVERFLOW_TARGET_UNCHANGED",
+									message: classified.message,
+									retryable: false,
+									rotatable: false,
+								},
+								modelSpec.family,
+								modelSpec.baseId,
+							);
+						}
+					}
+
+					releaseInFlight();
 					writer.fail(classified);
 					return;
 				}
-
-				if (classified.rotatable && canRetryPrePrompt && overflowHops < MAX_OVERFLOW_HOPS) {
-					const nextRoute = await this.#accountRouter.selectProfile(routeRequest);
-					if (nextRoute.ok && nextRoute.profile.id !== currentRoute.profile.id) {
-						overflowHops += 1;
-						currentRoute = nextRoute;
-						if (nextRoute.notifyUser) {
-							this.#notifyOverflow(nextRoute);
-						}
-						continue;
-					}
-				}
-
-				writer.fail(classified);
-				return;
+			}
+		} finally {
+			if (!handedOffToParked && !routeRecorded && !activeState?.routeOutcomeRecorded) {
+				recordCurrentRouteError({
+					kind: signal?.aborted ? "aborted" : "protocol_error",
+					status: signal?.aborted ? 499 : 500,
+					code: signal?.aborted ? "ABORTED" : "TURN_EXITED_UNSETTLED",
+					message: signal?.aborted
+						? "Turn aborted."
+						: "Antigravity turn exited without completing.",
+					retryable: false,
+					rotatable: false,
+				});
+			}
+			if (isEphemeral && mcpBridge && !handedOffToParked) {
+				await this.#stopAndRemoveEphemeralBridge(sessionKey, mcpBridge);
 			}
 		}
 	}
@@ -1231,6 +1460,7 @@ export class AntigravityEngine {
 		stream: AssistantMessageEventStream,
 		model: OmpModel,
 		toolResults: readonly ToolResultMessage[],
+		releaseInFlight: () => void,
 		signal?: AbortSignal,
 	): Promise<void> {
 		const writer = new StepWriter({
@@ -1242,8 +1472,12 @@ export class AntigravityEngine {
 		});
 
 		state.writer = writer;
+		state.releaseInFlight = releaseInFlight;
 		state.stepGate = Promise.withResolvers<"parked" | "settled">();
 		this.#attachStepAbort(state, signal);
+		if (state.aborted || state.settled) {
+			return;
+		}
 
 		// Replay any ACP updates that arrived while parked (e.g. during ≤6ms race window).
 		if (state.bufferedUpdates.length > 0) {
@@ -1306,7 +1540,9 @@ export class AntigravityEngine {
 		state.emittedMcpCallIds.add(call.callId);
 
 		if (state.writer === null) {
-			// Already parked on a previous tool call: queue for immediate dispatch on re-entry.
+			// Already parked on a previous tool call: defer early-ack countdown while queued
+			// and dispatch immediately on OMP re-entry.
+			call.deferEarlyAck?.();
 			state.queuedMcpCalls.push(call);
 			return;
 		}
@@ -1318,6 +1554,7 @@ export class AntigravityEngine {
 		const writer = state.writer;
 		if (!writer || writer.finished) return;
 
+		call.startEarlyAckTimer?.();
 		this.#flushPendingNoticeBuffer(state);
 		state.everParked = true;
 		state.timer.pause();
@@ -1331,9 +1568,10 @@ export class AntigravityEngine {
 			writer.usage(state.latestContextTokens);
 		}
 		writer.toolCall(call.callId, call.toolName, call.args);
-		writer.finish("toolUse", this.#buildPayload(state));
 
 		state.writer = null;
+		state.releaseInFlight();
+		writer.finish("toolUse", this.#buildPayload(state));
 		state.stepGate.resolve("parked");
 	}
 
@@ -1368,12 +1606,7 @@ export class AntigravityEngine {
 		}
 
 		// Post-tool error (toolsStartedCount > 0 because an MCP tool ran): NEVER retry or replay!
-		this.#accountRouter.recordError(
-			state.profile.id,
-			resolved.error,
-			state.modelSpec.family,
-			state.modelSpec.baseId,
-		);
+		this.#recordTurnErrorOnce(state, resolved.error);
 		if (resolved.error.kind === "tos_violation") {
 			this.#onNotice?.("error", resolved.error.message, {
 				code: resolved.error.code,
@@ -1385,11 +1618,27 @@ export class AntigravityEngine {
 	}
 
 	async #abandonParkedTurn(state: ActiveTurnState, reason: string): Promise<void> {
-		this.#activeTurns.delete(state.sessionKey);
+		if (this.#activeTurns.get(state.sessionKey) === state) {
+			this.#activeTurns.delete(state.sessionKey);
+		}
 		state.aborted = true;
+		state.settled = true;
+		if (!state.turnAbort.signal.aborted) {
+			state.turnAbort.abort();
+		}
 		state.timer.dispose();
 		state.detachStepAbort?.();
+		state.detachStepAbort = undefined;
 		state.unbindSession();
+
+		this.#recordTurnErrorOnce(state, {
+			kind: "aborted",
+			status: 499,
+			code: "PARKED_TURN_ABANDONED",
+			message: reason,
+			retryable: false,
+			rotatable: false,
+		});
 
 		for (const call of state.pendingMcpCalls.values()) {
 			call.resolve({ text: reason, isError: true });
@@ -1397,10 +1646,17 @@ export class AntigravityEngine {
 		state.pendingMcpCalls.clear();
 		state.queuedMcpCalls.length = 0;
 
-		if (!state.settled && !state.leaseReleased) {
-			await state.lease.client.sessionCancel(state.agySessionId).catch(() => {});
+		if (!state.leaseReleased) {
+			await raceWithTimeout(
+				state.lease.client.sessionCancel(state.agySessionId).catch(() => {}),
+				SHUTDOWN_CANCEL_TIMEOUT_MS,
+			);
 		}
 		this.#releaseLeaseOnce(state);
+		if (state.isEphemeral && state.mcpBridge) {
+			await this.#stopAndRemoveEphemeralBridge(state.sessionKey, state.mcpBridge);
+		}
+		state.releaseInFlight();
 		state.stepGate.resolve("settled");
 	}
 
@@ -1493,6 +1749,10 @@ export class AntigravityEngine {
 				});
 				isResumedSession = true;
 			} catch (resumeErr) {
+				const classifiedResume = classifyEngineError(resumeErr, this.#clock.now());
+				if (isFatalSessionOpenError(classifiedResume)) {
+					throw resumeErr;
+				}
 				this.#logger?.debug("ACP session/resume failed; attempting session/load", {
 					sessionId: sessionKey,
 					agyConversationId: persistedBinding.agyConversationId,
@@ -1507,6 +1767,10 @@ export class AntigravityEngine {
 					});
 					isResumedSession = true;
 				} catch (loadErr) {
+					const classifiedLoad = classifyEngineError(loadErr, this.#clock.now());
+					if (isFatalSessionOpenError(classifiedLoad)) {
+						throw loadErr;
+					}
 					this.#logger?.debug("ACP session/load failed; creating fresh session with context recovery", {
 						sessionId: sessionKey,
 						agyConversationId: persistedBinding.agyConversationId,
@@ -1569,23 +1833,80 @@ export class AntigravityEngine {
 		});
 	}
 
-	async #ensureMcpBridge(sessionKey: string, additiveTools: readonly OmpToolSchema[]): Promise<EngineMcpBridge> {
-		let bridge = this.#mcpBridges.get(sessionKey);
-		if (!bridge) {
-			bridge = this.#mcpBridgeFactory({
-				serverName: "omp-additive-tools",
-				onToolCall: call => this.#handleMcpToolCall(sessionKey, call),
-				logger: this.#logger,
-			});
-			this.#mcpBridges.set(sessionKey, bridge);
-			await bridge.start();
+	async #ensureMcpBridge(
+		sessionKey: string,
+		additiveTools: readonly OmpToolSchema[],
+		isEphemeral: boolean,
+	): Promise<EngineMcpBridge> {
+		const existing = this.#mcpBridges.get(sessionKey);
+		if (existing) {
+			// Refresh LRU position for named sessions.
+			if (!isEphemeral) {
+				this.#mcpBridges.delete(sessionKey);
+				this.#mcpBridges.set(sessionKey, existing);
+			}
+			existing.setTools(additiveTools);
+			return existing;
 		}
+
+		const bridge = this.#mcpBridgeFactory({
+			serverName: "omp-additive-tools",
+			onToolCall: call => this.#handleMcpToolCall(sessionKey, call),
+			logger: this.#logger,
+		});
+
+		try {
+			await bridge.start();
+		} catch (err) {
+			this.#stoppedBridges.add(bridge);
+			await bridge.stop().catch(() => {});
+			throw err;
+		}
+
 		bridge.setTools(additiveTools);
+		this.#mcpBridges.set(sessionKey, bridge);
+
+		if (!isEphemeral) {
+			await this.#evictIdleMcpBridges(sessionKey);
+		}
 		return bridge;
+	}
+
+	async #evictIdleMcpBridges(keepSessionKey: string): Promise<void> {
+		if (this.#mcpBridges.size <= MAX_NAMED_MCP_BRIDGES) return;
+
+		const evicted: EngineMcpBridge[] = [];
+		for (const [key, bridge] of this.#mcpBridges.entries()) {
+			if (this.#mcpBridges.size <= MAX_NAMED_MCP_BRIDGES) break;
+			if (key === keepSessionKey) continue;
+			if (this.#activeTurns.has(key) || this.#inFlightTurns.has(key)) continue;
+			this.#mcpBridges.delete(key);
+			if (!this.#stoppedBridges.has(bridge)) {
+				this.#stoppedBridges.add(bridge);
+				evicted.push(bridge);
+			}
+		}
+
+		if (evicted.length > 0) {
+			await Promise.allSettled(evicted.map(bridge => bridge.stop().catch(() => {})));
+		}
+	}
+
+	#stopAndRemoveEphemeralBridge(sessionKey: string, bridge?: EngineMcpBridge): Promise<void> {
+		if (!bridge) return Promise.resolve();
+		if (this.#mcpBridges.get(sessionKey) === bridge) {
+			this.#mcpBridges.delete(sessionKey);
+		}
+		if (this.#stoppedBridges.has(bridge)) {
+			return Promise.resolve();
+		}
+		this.#stoppedBridges.add(bridge);
+		return bridge.stop().catch(() => {});
 	}
 
 	#createTurnState(params: {
 		sessionKey: string;
+		isEphemeral: boolean;
 		agySessionId: string;
 		route: RouteDecision;
 		modelSpec: ResolvedAgyModelSpec;
@@ -1597,9 +1918,11 @@ export class AntigravityEngine {
 		lease: EngineHostLease;
 		mcpBridge?: EngineMcpBridge;
 		writer: StepWriter;
+		releaseInFlight: () => void;
 	}): ActiveTurnState {
 		const state: ActiveTurnState = {
 			sessionKey: params.sessionKey,
+			isEphemeral: params.isEphemeral,
 			agySessionId: params.agySessionId,
 			profile: params.route.profile,
 			profileHash: params.route.profileHash,
@@ -1615,6 +1938,8 @@ export class AntigravityEngine {
 			leaseReleased: false,
 			unbindSession: () => {},
 			mcpBridge: params.mcpBridge,
+			turnAbort: new AbortController(),
+			releaseInFlight: params.releaseInFlight,
 			timer: new ParkPausableTimer({
 				silenceWarningMs: this.#silenceWarningMs,
 				inactivityTimeoutMs: this.#inactivityTimeoutMin > 0 ? this.#inactivityTimeoutMin * 60_000 : 0,
@@ -1646,6 +1971,7 @@ export class AntigravityEngine {
 			bufferedUpdates: [],
 			pendingNoticeBuffer: "",
 			everParked: false,
+			routeOutcomeRecorded: false,
 			settled: false,
 			aborted: false,
 		};
@@ -1811,6 +2137,9 @@ export class AntigravityEngine {
 		const onAbort = (): void => {
 			if (state.settled || state.aborted) return;
 			state.aborted = true;
+			if (!state.turnAbort.signal.aborted) {
+				state.turnAbort.abort();
+			}
 			void state.lease.client.sessionCancel(state.agySessionId).catch(() => {});
 			for (const call of state.pendingMcpCalls.values()) {
 				call.resolve({ text: "Turn aborted by caller.", isError: true });
@@ -1841,6 +2170,9 @@ export class AntigravityEngine {
 
 	#handleInactivityTimeout(state: ActiveTurnState, elapsedMs: number): void {
 		if (state.settled || state.aborted) return;
+		if (!state.turnAbort.signal.aborted) {
+			state.turnAbort.abort();
+		}
 		void state.lease.client.sessionCancel(state.agySessionId).catch(() => {});
 		const err: ClassifiedError = {
 			kind: "transport_error",
@@ -1850,6 +2182,12 @@ export class AntigravityEngine {
 			retryable: false,
 			rotatable: false,
 		};
+		for (const call of state.pendingMcpCalls.values()) {
+			call.resolve({ text: err.message, isError: true });
+		}
+		state.pendingMcpCalls.clear();
+		state.queuedMcpCalls.length = 0;
+		this.#recordTurnErrorOnce(state, err);
 		this.#finalizeError(state, err);
 	}
 
@@ -1897,6 +2235,17 @@ export class AntigravityEngine {
 		return { kind: "success", result: outcome.result };
 	}
 
+	#recordTurnErrorOnce(state: ActiveTurnState, error: ClassifiedError): void {
+		if (state.routeOutcomeRecorded) return;
+		state.routeOutcomeRecorded = true;
+		this.#accountRouter.recordError(
+			state.profile.id,
+			error,
+			state.modelSpec.family,
+			state.modelSpec.baseId,
+		);
+	}
+
 	#finalizeSuccess(state: ActiveTurnState, result: AcpPromptResult): void {
 		if (state.settled) return;
 		state.settled = true;
@@ -1909,11 +2258,14 @@ export class AntigravityEngine {
 			writer.usage(state.latestContextTokens, result.usage);
 		}
 
-		this.#accountRouter.recordSuccess(
-			state.profile.id,
-			state.modelSpec.family,
-			state.modelSpec.baseId,
-		);
+		if (!state.routeOutcomeRecorded) {
+			state.routeOutcomeRecorded = true;
+			this.#accountRouter.recordSuccess(
+				state.profile.id,
+				state.modelSpec.family,
+				state.modelSpec.baseId,
+			);
+		}
 
 		// Synchronous atomic flush BEFORE emitting `done` so fast `omp -p` exits keep `omp -c` bindings!
 		this.#persistSessionBindingSync(state);
@@ -1933,6 +2285,7 @@ export class AntigravityEngine {
 		if (state.settled) return;
 		state.settled = true;
 
+		this.#recordTurnErrorOnce(state, error);
 		const writer = state.writer;
 		const payload = this.#buildPayload(state);
 
@@ -1947,7 +2300,11 @@ export class AntigravityEngine {
 		if (state.settled) return;
 		state.settled = true;
 		state.aborted = true;
+		if (!state.turnAbort.signal.aborted) {
+			state.turnAbort.abort();
+		}
 
+		this.#recordTurnErrorOnce(state, error);
 		const writer = state.writer;
 		const payload = this.#buildPayload(state);
 
@@ -1960,7 +2317,7 @@ export class AntigravityEngine {
 
 	#cleanupCompletedState(
 		state: ActiveTurnState,
-		options?: { keepLiveSession?: boolean },
+		options?: { keepLiveSession?: boolean; keepTurnSlot?: boolean },
 	): void {
 		if (this.#activeTurns.get(state.sessionKey) === state) {
 			this.#activeTurns.delete(state.sessionKey);
@@ -1976,6 +2333,12 @@ export class AntigravityEngine {
 		state.detachStepAbort = undefined;
 		state.unbindSession();
 		this.#releaseLeaseOnce(state);
+		if (!options?.keepTurnSlot) {
+			if (state.isEphemeral && state.mcpBridge) {
+				void this.#stopAndRemoveEphemeralBridge(state.sessionKey, state.mcpBridge);
+			}
+			state.releaseInFlight();
+		}
 		state.stepGate.resolve("settled");
 	}
 
@@ -2043,6 +2406,7 @@ export class AntigravityEngine {
 			"warning",
 			`Antigravity routed${from} to overflow profile "${decision.profile.id}"${reason}.`,
 			{
+				overflow: true,
 				profileId: decision.profile.id,
 				overflowFrom: decision.overflowFrom,
 				overflowReason: decision.overflowReason,

@@ -41,6 +41,7 @@ import type {
 import { AgyUsageService } from "../core/usage.ts";
 import {
 	registerAgyCommands,
+	resolveAgentRoutingHints,
 	sanitizeDisplayText,
 	sanitizeSingleLine,
 	type StepDisplayMode,
@@ -55,6 +56,8 @@ export const DEFAULT_PROVIDER_ID = "antigravity-native";
 export const DEFAULT_API_ID = "antigravity-native-acp";
 export const RESERVED_BUILTIN_API_ID = "antigravity-acp";
 export const STATUS_BAR_KEY = "antigravity-acp";
+const SESSION_SHUTDOWN_TIMEOUT_MS = 1_600;
+const MAX_TRACKED_SESSION_CONTEXTS = 256;
 
 const AUTO_EDIT_SAFE_TOOL_KINDS = new Set([
 	"read",
@@ -167,6 +170,19 @@ export interface OmpSessionManagerLike {
 	getSessionId?(): string | undefined;
 }
 
+/**
+ * Structural match for OMP 19.4.1+ `ExtensionAgentIdentity` (plus legacy
+ * `{ role, depth }` test fixtures).
+ */
+export interface OmpAgentIdentity {
+	kind?: "main" | "sub";
+	id?: string;
+	name?: string;
+	role?: string;
+	depth?: number;
+	parentId?: string;
+}
+
 export interface OmpExtensionContext {
 	ui: OmpUiContext;
 	hasUI: boolean;
@@ -174,7 +190,7 @@ export interface OmpExtensionContext {
 	mode?: string;
 	model?: { id: string; provider: string };
 	sessionManager?: OmpSessionManagerLike;
-	agent?: { depth?: number; role?: string };
+	agent?: OmpAgentIdentity;
 }
 
 export interface OmpCommandContext extends OmpExtensionContext {
@@ -685,8 +701,46 @@ export function createAntigravityExtension(
 		}
 	}
 
-	let activeUiContext: OmpExtensionContext | undefined;
+	const sessionContexts = new Map<string, OmpExtensionContext>();
+	const sessionOverflowState = new Map<string, { profileId: string; overflow: boolean }>();
+	let lastActiveContext: OmpExtensionContext | undefined;
 	let lastOverflowState: { profileId: string; overflow: boolean } | undefined;
+
+	const isSubagentContext = (ctx?: OmpExtensionContext): boolean => {
+		if (!ctx?.agent) return false;
+		if (ctx.agent.kind === "sub") return true;
+		return typeof ctx.agent.depth === "number" && ctx.agent.depth > 0;
+	};
+
+	const getSessionContext = (sessionId?: string): OmpExtensionContext | undefined => {
+		if (sessionId) {
+			const exact = sessionContexts.get(sessionId);
+			if (exact) return exact;
+		}
+		return lastActiveContext;
+	};
+
+	const registerSessionContext = (ctx: OmpExtensionContext): string | undefined => {
+		const rawSessionId = ctx.sessionManager?.getSessionId?.();
+		const sessionId =
+			typeof rawSessionId === "string" && rawSessionId.trim().length > 0 ? rawSessionId : undefined;
+		if (sessionId) {
+			if (sessionContexts.has(sessionId)) {
+				sessionContexts.delete(sessionId);
+			}
+			sessionContexts.set(sessionId, ctx);
+			while (sessionContexts.size > MAX_TRACKED_SESSION_CONTEXTS) {
+				const oldestKey = sessionContexts.keys().next().value;
+				if (oldestKey === undefined) break;
+				sessionContexts.delete(oldestKey);
+				sessionOverflowState.delete(oldestKey);
+			}
+		}
+		if (!isSubagentContext(ctx) || !lastActiveContext) {
+			lastActiveContext = ctx;
+		}
+		return sessionId;
+	};
 
 	const usageService =
 		options.usageService ??
@@ -745,35 +799,36 @@ export function createAntigravityExtension(
 		return await resolvePermissionWithUi(req, {
 			profileId: ctxInfo.profileId,
 			approvalMode: ctxInfo.approvalMode ?? defaultApprovalMode,
-			ctx: uiContext ?? activeUiContext,
+			ctx: uiContext ?? getSessionContext(ctxInfo.sessionId),
 		});
 	};
 
 	const resolveElicitation = async (
 		req: AcpElicitationRequest,
-		_ctxInfo: { sessionId: string; profileId: string },
+		ctxInfo: { sessionId: string; profileId: string },
 		uiContext?: OmpExtensionContext,
 	): Promise<AcpElicitationResponse> => {
-		return await resolveElicitationWithUi(req, uiContext ?? activeUiContext);
+		return await resolveElicitationWithUi(req, uiContext ?? getSessionContext(ctxInfo.sessionId));
 	};
 
 	const updateStatusBar = (
 		ctx?: OmpExtensionContext,
 		override?: Partial<StatusBadgeInput>,
 	): void => {
-		const targetCtx = ctx ?? activeUiContext;
+		const targetCtx = ctx ?? lastActiveContext;
 		if (!targetCtx) return;
 
 		const sessionId = targetCtx.sessionManager?.getSessionId?.() ?? "interactive-default";
 		const pin = accountRouter.getSessionPin(sessionId);
 		const modelId = targetCtx.model?.id ?? "gemini-4-neon";
+		const agentHints = resolveAgentRoutingHints(targetCtx.agent);
 		const inspected = accountRouter.inspectEffectiveRule({
 			sessionId,
 			cwd: targetCtx.cwd,
 			modelId,
 			modelFamily: classifyModelFamily(modelId),
-			agentRole: targetCtx.agent?.role,
-			taskDepth: targetCtx.agent?.depth,
+			agentRole: agentHints.agentRole,
+			taskDepth: agentHints.taskDepth,
 		});
 
 		const profileId =
@@ -783,9 +838,10 @@ export function createAntigravityExtension(
 			profileStore.load().defaultProfileId;
 		const profile = profileStore.getProfile(profileId);
 		const quotaSnapshot = override?.quotaSnapshot ?? usageService.getCached(profileId);
+		const trackedOverflow = sessionOverflowState.get(sessionId) ?? lastOverflowState;
 		const overflow =
 			override?.overflow ??
-			(lastOverflowState?.profileId === profileId ? lastOverflowState.overflow : false);
+			(trackedOverflow?.profileId === profileId ? trackedOverflow.overflow : false);
 
 		const badge = formatStatusBadge({
 			profileId,
@@ -817,11 +873,24 @@ export function createAntigravityExtension(
 			onElicitationRequest: async (req, ctxInfo) => await resolveElicitation(req, ctxInfo),
 			onNotice: (level, message, meta) => {
 				const clean = sanitizeDisplayText(message);
-				if (meta && typeof meta.profileId === "string" && meta.overflow === true) {
-					lastOverflowState = { profileId: meta.profileId, overflow: true };
-					updateStatusBar(activeUiContext, { profileId: meta.profileId, overflow: true });
+				const noticeSessionId =
+					typeof meta?.sessionId === "string" && meta.sessionId.trim().length > 0
+						? meta.sessionId
+						: undefined;
+				const targetCtx = getSessionContext(noticeSessionId);
+				const isOverflow =
+					meta?.overflow === true || typeof meta?.overflowFrom === "string";
+				if (meta && typeof meta.profileId === "string" && isOverflow) {
+					const overflowEntry = { profileId: meta.profileId, overflow: true };
+					if (noticeSessionId) {
+						sessionOverflowState.set(noticeSessionId, overflowEntry);
+					}
+					if (!isSubagentContext(targetCtx)) {
+						lastOverflowState = overflowEntry;
+					}
+					updateStatusBar(targetCtx, { profileId: meta.profileId, overflow: true });
 				}
-				activeUiContext?.ui.notify(clean, level);
+				targetCtx?.ui.notify(clean, level);
 			},
 		});
 
@@ -832,7 +901,7 @@ export function createAntigravityExtension(
 				const explicit = profileStore.getProfile(accountId);
 				if (explicit) return explicit;
 			}
-			const sessionId = activeUiContext?.sessionManager?.getSessionId?.();
+			const sessionId = lastActiveContext?.sessionManager?.getSessionId?.();
 			if (sessionId) {
 				const pin = accountRouter.getSessionPin(sessionId);
 				if (pin) {
@@ -855,8 +924,39 @@ export function createAntigravityExtension(
 	const shutdown = async (): Promise<void> => {
 		sessionStore.flushSync();
 		accountRouter.saveState();
-		activeUiContext?.ui.setStatus(STATUS_BAR_KEY, undefined);
-		await engine.shutdown();
+		const cleared = new Set<OmpExtensionContext>();
+		for (const ctx of sessionContexts.values()) {
+			cleared.add(ctx);
+			ctx.ui.setStatus(STATUS_BAR_KEY, undefined);
+		}
+		if (lastActiveContext && !cleared.has(lastActiveContext)) {
+			lastActiveContext.ui.setStatus(STATUS_BAR_KEY, undefined);
+		}
+		sessionContexts.clear();
+		sessionOverflowState.clear();
+		lastActiveContext = undefined;
+		lastOverflowState = undefined;
+
+		let timer: Timer | undefined;
+		const shutdownPromise = Promise.resolve().then(() => engine.shutdown());
+		void shutdownPromise.catch(err => {
+			options.logger?.warn("Antigravity engine shutdown failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		});
+
+		const timeoutPromise = new Promise<void>(resolve => {
+			timer = setTimeout(resolve, SESSION_SHUTDOWN_TIMEOUT_MS);
+			timer.unref?.();
+		});
+
+		try {
+			await Promise.race([shutdownPromise, timeoutPromise]);
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+			}
+		}
 	};
 
 	const register = (pi: OmpExtensionApi): void => {
@@ -878,10 +978,21 @@ export function createAntigravityExtension(
 				return stampModelApi(discovered, apiId);
 			},
 			streamSimple: (model, context, streamOptions) => {
+				const sessionId = streamOptions?.sessionId;
+				const sessionCtx =
+					(sessionId ? sessionContexts.get(sessionId) : undefined) ?? lastActiveContext;
+				const agentHints = resolveAgentRoutingHints(sessionCtx?.agent);
+				const agentRole = streamOptions?.agentRole ?? agentHints.agentRole;
+				const taskDepth = streamOptions?.taskDepth ?? agentHints.taskDepth;
+				const parentSessionId = streamOptions?.parentSessionId ?? agentHints.parentSessionId;
+
 				const mergedOptions: SimpleStreamOptions = {
 					...streamOptions,
-					cwd: streamOptions?.cwd ?? activeUiContext?.cwd,
+					cwd: streamOptions?.cwd ?? sessionCtx?.cwd,
 					approvalMode: streamOptions?.approvalMode ?? defaultApprovalMode,
+					...(agentRole !== undefined ? { agentRole } : {}),
+					taskDepth,
+					...(parentSessionId !== undefined ? { parentSessionId } : {}),
 				};
 				const stream = engine.streamSimple(model, context, mergedOptions);
 				void stream.result().then(
@@ -889,8 +1000,18 @@ export function createAntigravityExtension(
 						const payload = msg.providerPayload;
 						if (payload) {
 							const isOverflow = Boolean(payload.overflowFrom);
-							lastOverflowState = { profileId: payload.profileId, overflow: isOverflow };
-							updateStatusBar(activeUiContext, {
+							const overflowEntry = { profileId: payload.profileId, overflow: isOverflow };
+							if (sessionId) {
+								sessionOverflowState.set(sessionId, overflowEntry);
+							}
+							const targetCtx =
+								(sessionId ? sessionContexts.get(sessionId) : undefined) ??
+								sessionCtx ??
+								lastActiveContext;
+							if (!isSubagentContext(targetCtx) && taskDepth === 0) {
+								lastOverflowState = overflowEntry;
+							}
+							updateStatusBar(targetCtx, {
 								profileId: payload.profileId,
 								billingClass: payload.billingClass,
 								overflow: isOverflow,
@@ -927,8 +1048,7 @@ export function createAntigravityExtension(
 		});
 
 		pi.on("session_start", (_event, ctx) => {
-			activeUiContext = ctx;
-			const sessionId = ctx.sessionManager?.getSessionId?.();
+			const sessionId = registerSessionContext(ctx);
 			if (sessionId) {
 				const binding = sessionStore.get(sessionId);
 				if (binding) {
@@ -939,19 +1059,35 @@ export function createAntigravityExtension(
 		});
 
 		pi.on("session_switch", (_event, ctx) => {
-			activeUiContext = ctx;
-			lastOverflowState = undefined;
-			const sessionId = ctx.sessionManager?.getSessionId?.();
+			const sessionId = registerSessionContext(ctx);
 			if (sessionId) {
+				sessionOverflowState.delete(sessionId);
 				const binding = sessionStore.get(sessionId);
 				if (binding) {
 					accountRouter.restoreStickyBinding(sessionId, binding.profileHash);
 				}
 			}
+			if (!isSubagentContext(ctx)) {
+				lastOverflowState = undefined;
+			}
 			updateStatusBar(ctx);
 		});
 
-		pi.on("session_shutdown", async () => {
+		pi.on("session_shutdown", async (_event, ctx) => {
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			if (sessionId) {
+				sessionContexts.delete(sessionId);
+				sessionOverflowState.delete(sessionId);
+			}
+			ctx?.ui?.setStatus(STATUS_BAR_KEY, undefined);
+			if (lastActiveContext === ctx) {
+				lastActiveContext = sessionContexts.values().next().value;
+			}
+			if (isSubagentContext(ctx) && sessionContexts.size > 0) {
+				sessionStore.flushSync();
+				accountRouter.saveState();
+				return;
+			}
 			await shutdown();
 		});
 

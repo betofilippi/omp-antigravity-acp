@@ -139,7 +139,7 @@ export interface AssistantMessage {
 	timestamp: number;
 	errorMessage?: string;
 	errorStatus?: number;
-	errorId?: string;
+	errorId?: number;
 	providerPayload?: AntigravityProviderPayload;
 }
 
@@ -582,7 +582,12 @@ export interface OmpUsageProvider {
 	failureBackoffMs?: number;
 	usesRequestKey?: boolean;
 	fetchUsage(
-		params: { provider: string; accountId?: string; signal?: AbortSignal },
+		params: {
+			provider: string;
+			accountId?: string;
+			credential?: { accountId?: string };
+			signal?: AbortSignal;
+		},
 		ctx?: { previousReport?: OmpUsageReport },
 	): Promise<OmpUsageReport | null>;
 }

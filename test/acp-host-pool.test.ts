@@ -18,6 +18,16 @@ const authMethodsCalled = [];
 const configHistory = new Map();
 const pendingServerReqs = new Map();
 
+function getNumericFlag(prefix, fallback) {
+	const found = process.argv.find(a => a.startsWith(prefix));
+	if (!found) return fallback;
+	const parsed = Number(found.slice(prefix.length));
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const slowInitMs = getNumericFlag("--slow-init-ms=", 25);
+const slowCloseMs = getNumericFlag("--slow-close-ms=", 0);
+
 function send(obj) {
 	process.stdout.write(JSON.stringify(obj) + "\\n");
 }
@@ -34,8 +44,10 @@ async function handleRequest(msg) {
 	const { id, method, params } = msg;
 
 	if (method === "initialize") {
-		// Small startup delay to exercise concurrent cold-start coalescing.
-		await Bun.sleep(25);
+		// Configurable startup delay to exercise concurrent cold-start coalescing and mid-start shutdown.
+		if (slowInitMs > 0) {
+			await Bun.sleep(slowInitMs);
+		}
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -294,6 +306,33 @@ async function handleRequest(msg) {
 			return;
 		}
 
+		if (text === "__ELICIT_NO_SESSION__") {
+			const elicRes = await sendServerRequest("elicitation/create", {
+				message: "Confirm deployment without sessionId",
+				mode: "form",
+			});
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: JSON.stringify(elicRes) },
+					},
+				},
+			});
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			return;
+		}
+
+		if (text.startsWith("__HOLD__:")) {
+			const ms = Number(text.slice("__HOLD__:".length)) || 100;
+			await Bun.sleep(ms);
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			return;
+		}
+
 		send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 		return;
 	}
@@ -329,6 +368,10 @@ process.stdin.on("data", chunk => {
 	}
 });
 process.stdin.on("end", () => {
+	if (slowCloseMs > 0) {
+		setTimeout(() => process.exit(0), slowCloseMs);
+		return;
+	}
 	process.exit(0);
 });
 `;
@@ -713,5 +756,253 @@ describe("AcpHostPool applySessionConfig, auth & lifecycle", () => {
 			registry.uninstallHostSafeHandlers();
 		}
 		expect(registry.activeCount).toBe(0);
+	});
+
+	it("evictProfile closes a live or mid-start host cleanly without touching sibling profiles", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: profile => ({
+				args: profile.id === "slow-start" ? ["--slow-init-ms=400"] : [],
+				env: process.env,
+			}),
+		});
+
+		const work = makeProfile({ id: "work" });
+		const personal = makeProfile({ id: "personal" });
+		const slow = makeProfile({ id: "slow-start" });
+
+		try {
+			const leaseWork = await pool.acquire({ profile: work, cwd: tmpDir });
+			const leasePersonal = await pool.acquire({ profile: personal, cwd: tmpDir });
+			leaseWork.release();
+			leasePersonal.release();
+
+			expect(pool.stats().aliveHosts).toBe(2);
+			expect(registry.activeCount).toBe(2);
+
+			// Evict only "work" -> "personal" remains alive and untouched.
+			await pool.evictProfile("work", 1_000);
+			expect(pool.stats().totalHosts).toBe(1);
+			expect(pool.stats().aliveHosts).toBe(1);
+			expect(pool.stats().profiles[0]?.profileId).toBe("personal");
+			expect(registry.activeCount).toBe(1);
+
+			// Idempotent on nonexistent profile.
+			await pool.evictProfile("nonexistent-profile");
+
+			// Evict a profile mid-start -> rejects in-flight acquire and leaves zero orphans!
+			const midStartAcquire = pool.acquire({ profile: slow, cwd: tmpDir });
+			await Bun.sleep(40);
+			await pool.evictProfile("slow-start", 1_000);
+			await expect(midStartAcquire).rejects.toThrow();
+			expect(pool.stats().totalHosts).toBe(1);
+			expect(registry.activeCount).toBe(1);
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+		expect(registry.activeCount).toBe(0);
+	});
+
+	it("serializes #1884 upgrade close+spawn atomically inside entry.starting under concurrent acquires", async () => {
+		const registry = new ProcessRegistry();
+		let spawnCount = 0;
+
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: () => {
+				spawnCount += 1;
+				return {
+					args: ["--slow-close-ms=120", "--slow-init-ms=40"],
+					env: process.env,
+				};
+			},
+		});
+
+		const profile = makeProfile({ id: "upgrade-race", maxInFlight: 4 });
+
+		try {
+			// Initial host without --process-per-session.
+			const lease0 = await pool.acquire({ profile, cwd: tmpDir, useHttpMcp: false });
+			const oldPid = lease0.client.pid;
+			expect(spawnCount).toBe(1);
+			lease0.release();
+
+			// Trigger upgrade (previous.close takes ~120ms) and fire concurrent acquires while closing!
+			const p1 = pool.acquire({ profile, cwd: tmpDir, useHttpMcp: true });
+			await Bun.sleep(20);
+			const p2 = pool.acquire({ profile, cwd: tmpDir, useHttpMcp: true });
+			const p3 = pool.acquire({ profile, cwd: tmpDir, useHttpMcp: false });
+
+			const [l1, l2, l3] = await Promise.all([p1, p2, p3]);
+
+			// Strictly ONE replacement process spawned (2 total = initial + upgraded), NEVER 3!
+			expect(spawnCount).toBe(2);
+			expect(l1.client.pid).not.toBe(oldPid);
+			expect(l2.client.pid).toBe(l1.client.pid);
+			expect(l3.client.pid).toBe(l1.client.pid);
+			expect(l1.client.initializeResult?.agentCapabilities?.argv).toContain("--process-per-session");
+			expect(registry.activeCount).toBe(1);
+
+			l1.release();
+			l2.release();
+			l3.release();
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+		expect(registry.activeCount).toBe(0);
+	});
+
+	it("shutdownAll closes mid-start spawning clients immediately so zero orphan processes escape", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: () => ({
+				args: ["--slow-init-ms=450"],
+				env: process.env,
+			}),
+		});
+
+		const profile = makeProfile({ id: "mid-start-shutdown" });
+
+		try {
+			const pendingAcquire = pool.acquire({ profile, cwd: tmpDir });
+			// Allow subprocess to spawn and enter initialize wait.
+			await Bun.sleep(40);
+			expect(registry.activeCount).toBe(1);
+
+			await pool.shutdownAll();
+			await expect(pendingAcquire).rejects.toThrow();
+
+			expect(pool.stats().totalHosts).toBe(0);
+			expect(pool.stats().aliveHosts).toBe(0);
+			expect(registry.activeCount).toBe(0);
+
+			// Ensure nothing re-registers or escapes after original init window elapses.
+			await Bun.sleep(500);
+			expect(pool.stats().totalHosts).toBe(0);
+			expect(registry.activeCount).toBe(0);
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("routes elicitation/create without sessionId to sole active session and stays fail-closed when 0 or >1 sessions exist", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processPerSession: true,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: () => ({ args: [], env: process.env }),
+		});
+
+		const profile = makeProfile({ id: "elicit-prof", maxInFlight: 4 });
+
+		try {
+			// Case 1: Sole active session -> routed to its onElicitationRequest handler!
+			const soleChunks: string[] = [];
+			let soleElicitCalls = 0;
+			const soleLease = await pool.acquire({
+				profile,
+				cwd: tmpDir,
+				onSessionUpdate: u => {
+					if (u.kind === "agent_message_chunk") soleChunks.push(u.text);
+				},
+				onElicitationRequest: async () => {
+					soleElicitCalls += 1;
+					return { action: "accept", content: { target: "sole-session" } };
+				},
+			});
+			try {
+				const sess = await soleLease.client.sessionNew({ cwd: tmpDir });
+				soleLease.bindSession(sess.sessionId);
+				await soleLease.client.sessionPrompt({
+					sessionId: sess.sessionId,
+					prompt: [{ type: "text", text: "__ELICIT_NO_SESSION__" }],
+				});
+				expect(soleElicitCalls).toBe(1);
+				expect(JSON.parse(soleChunks.join(""))).toEqual({
+					action: "accept",
+					content: { target: "sole-session" },
+				});
+			} finally {
+				soleLease.release();
+			}
+
+			// Case 2: Two concurrent active sessions -> fail-closed { action: "decline" }!
+			const chunksA: string[] = [];
+			let elicitCallsMulti = 0;
+			const leaseA = await pool.acquire({
+				profile,
+				cwd: tmpDir,
+				onSessionUpdate: u => {
+					if (u.kind === "agent_message_chunk") chunksA.push(u.text);
+				},
+				onElicitationRequest: async () => {
+					elicitCallsMulti += 1;
+					return { action: "accept", content: { from: "A" } };
+				},
+			});
+			const leaseB = await pool.acquire({
+				profile,
+				cwd: tmpDir,
+				onElicitationRequest: async () => {
+					elicitCallsMulti += 1;
+					return { action: "accept", content: { from: "B" } };
+				},
+			});
+			try {
+				const sessA = await leaseA.client.sessionNew({ cwd: tmpDir });
+				const sessB = await leaseB.client.sessionNew({ cwd: tmpDir });
+				leaseA.bindSession(sessA.sessionId);
+				leaseB.bindSession(sessB.sessionId);
+
+				await leaseA.client.sessionPrompt({
+					sessionId: sessA.sessionId,
+					prompt: [{ type: "text", text: "__ELICIT_NO_SESSION__" }],
+				});
+				expect(elicitCallsMulti).toBe(0);
+				expect(JSON.parse(chunksA.join(""))).toEqual({ action: "decline" });
+			} finally {
+				leaseA.release();
+				leaseB.release();
+			}
+
+			// Case 3: Zero bound session handlers -> fail-closed { action: "decline" }!
+			const leaseZero = await pool.acquire({ profile, cwd: tmpDir });
+			try {
+				const sessZ = await leaseZero.client.sessionNew({ cwd: tmpDir });
+				const zeroUpdates: string[] = [];
+				const unsub = leaseZero.client.subscribeSession(sessZ.sessionId, {
+					onSessionUpdate: u => {
+						if (u.kind === "agent_message_chunk") zeroUpdates.push(u.text);
+					},
+				});
+				try {
+					await leaseZero.client.sessionPrompt({
+						sessionId: sessZ.sessionId,
+						prompt: [{ type: "text", text: "__ELICIT_NO_SESSION__" }],
+					});
+					expect(JSON.parse(zeroUpdates.join(""))).toEqual({ action: "decline" });
+				} finally {
+					unsub();
+				}
+			} finally {
+				leaseZero.release();
+			}
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
 	});
 });

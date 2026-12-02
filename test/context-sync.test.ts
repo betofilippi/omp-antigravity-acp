@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { MAX_OUTBOUND_FRAME_BYTES } from "../src/core/compliance.ts";
 import {
 	DEVELOPER_REMINDER_NOTICE,
+	OVERSIZED_IMAGE_OMITTED_NOTICE,
 	buildCompliantTurnPrompt,
 } from "../src/core/context-sync.ts";
 import type { AssistantMessage, OmpContext } from "../src/core/types.ts";
@@ -344,5 +345,79 @@ describe("buildCompliantTurnPrompt — outbound frame byte ceiling", () => {
 			type: "text",
 			text: "Final question",
 		});
+	});
+
+	test("omits oversized user image blocks with explicit notice and truncated=true instead of overflowing maxFrameBytes", () => {
+		const oversizedBase64 = "B".repeat(MAX_OUTBOUND_FRAME_BYTES + 128_000);
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Please inspect this architecture diagram" },
+							{ type: "image", data: oversizedBase64, mimeType: "image/png" },
+						],
+					},
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(built.truncated).toBe(true);
+		expect(built.byteLength).toBeLessThanOrEqual(MAX_OUTBOUND_FRAME_BYTES);
+		expect(built.blocks.some(b => b.type === "image")).toBe(false);
+		expect(built.blocks).toEqual([
+			{ type: "text", text: "Please inspect this architecture diagram" },
+			{ type: "text", text: OVERSIZED_IMAGE_OMITTED_NOTICE },
+		]);
+
+		// Image-only oversized prompt still yields a valid non-empty notice within cap.
+		const imageOnly = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "image", data: "C".repeat(2_048), mimeType: "image/jpeg" }],
+					},
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+			maxFrameBytes: 1_024,
+		});
+
+		expect(imageOnly.truncated).toBe(true);
+		expect(imageOnly.byteLength).toBeLessThanOrEqual(1_024);
+		expect(imageOnly.blocks).toEqual([{ type: "text", text: OVERSIZED_IMAGE_OMITTED_NOTICE }]);
+
+		// Mixed small + oversized images: omits ONLY the oversized image and keeps the small one intact.
+		const smallImg = "iVBORw0KGgo=";
+		const mixed = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Compare these two" },
+							{ type: "image", data: smallImg, mimeType: "image/png" },
+							{ type: "image", data: "D".repeat(2_048), mimeType: "image/png" },
+						],
+					},
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+			maxFrameBytes: 1_024,
+		});
+
+		expect(mixed.truncated).toBe(true);
+		expect(mixed.byteLength).toBeLessThanOrEqual(1_024);
+		expect(mixed.blocks).toEqual([
+			{ type: "text", text: "Compare these two" },
+			{ type: "image", data: smallImg, mimeType: "image/png" },
+			{ type: "text", text: OVERSIZED_IMAGE_OMITTED_NOTICE },
+		]);
 	});
 });

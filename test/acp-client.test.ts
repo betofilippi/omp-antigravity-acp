@@ -447,6 +447,38 @@ async function handleRequest(msg) {
 			return;
 		}
 
+		if (firstText === "__REPLY_AND_EXIT__") {
+			// Flush a final update + large JSON-RPC result and exit immediately to
+			// exercise #watchProcessExit stdout-drain ordering.
+			const payload = "final-chunk-" + "Z".repeat(16 * 1024);
+			sendJson({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: payload },
+					},
+				},
+			});
+			sendJson({
+				jsonrpc: "2.0",
+				id,
+				result: { stopReason: "end_turn", usage: { inputTokens: 7, outputTokens: 3 } },
+			});
+			process.exit(0);
+		}
+
+		if (firstText === "__ERROR_AND_EXIT__") {
+			sendJson({
+				jsonrpc: "2.0",
+				id,
+				error: { code: -32042, message: "Final quota notice before exit" },
+			});
+			process.exit(1);
+		}
+
 		// Default echo prompt.
 		sendJson({
 			jsonrpc: "2.0",
@@ -1007,6 +1039,76 @@ describe("AcpClient server->client requests, cancellation, and kill fallback", (
 		expect(registry.activeCount).toBe(0);
 		expect(elapsedMs).toBeLessThan(2_000);
 		registry.uninstallHostSafeHandlers();
+	});
+
+	it("drains buffered final stdout frames before failing pending RPCs on fast-exiting servers", async () => {
+		for (let i = 0; i < 5; i += 1) {
+			const registry = new ProcessRegistry();
+			const chunks: string[] = [];
+			const exitDeferred = Promise.withResolvers<number | null>();
+			const client = new AcpClient({
+				binaryPath: process.execPath,
+				args: [fakeServerPath],
+				cwd: tmpDir,
+				env: process.env,
+				processRegistry: registry,
+				onSessionUpdate: update => {
+					if (update.kind === "agent_message_chunk") chunks.push(update.text);
+				},
+				onExit: code => {
+					exitDeferred.resolve(code);
+				},
+			});
+
+			try {
+				await client.start();
+				const session = await client.sessionNew({ cwd: tmpDir });
+				const res = await client.sessionPrompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "__REPLY_AND_EXIT__" }],
+				});
+				expect(res.stopReason).toBe("end_turn");
+				expect(res.usage?.inputTokens).toBe(7);
+				expect(chunks.join("")).toBe(`final-chunk-${"Z".repeat(16 * 1024)}`);
+				expect(await exitDeferred.promise).toBe(0);
+			} finally {
+				await client.close();
+				registry.uninstallHostSafeHandlers();
+			}
+		}
+
+		// Also preserve final JSON-RPC error responses emitted right before a non-zero exit.
+		const registry = new ProcessRegistry();
+		const exitDeferred = Promise.withResolvers<number | null>();
+		const client = new AcpClient({
+			binaryPath: process.execPath,
+			args: [fakeServerPath],
+			cwd: tmpDir,
+			env: process.env,
+			processRegistry: registry,
+			onExit: code => {
+				exitDeferred.resolve(code);
+			},
+		});
+
+		try {
+			await client.start();
+			const session = await client.sessionNew({ cwd: tmpDir });
+			await expect(
+				client.sessionPrompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "__ERROR_AND_EXIT__" }],
+				}),
+			).rejects.toMatchObject({
+				name: "AcpRpcError",
+				code: -32042,
+				message: "Final quota notice before exit",
+			});
+			expect(await exitDeferred.promise).toBe(1);
+		} finally {
+			await client.close();
+			registry.uninstallHostSafeHandlers();
+		}
 	});
 });
 

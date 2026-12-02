@@ -14,9 +14,12 @@ import type {
 	SubprocessResult,
 } from "../src/core/types.ts";
 import {
+	executeAgyCommand,
 	getAgyCommandCompletions,
 	parseCommandArgs,
+	resolveAgentRoutingHints,
 	sanitizeDisplayText,
+	type AgyCommandDeps,
 } from "../src/omp-extension/commands.ts";
 import {
 	NxtPolicyAdapter,
@@ -31,6 +34,7 @@ import {
 	resolveElicitationWithUi,
 	resolvePermissionWithUi,
 	type AntigravityEngineLike,
+	type OmpAgentIdentity,
 	type OmpApprovalAnswer,
 	type OmpApprovalPrompt,
 	type OmpAskDialogQuestion,
@@ -231,6 +235,8 @@ function createMockUiContext(options?: {
 	hasUI?: boolean;
 	cwd?: string;
 	sessionId?: string;
+	modelId?: string;
+	agent?: OmpAgentIdentity;
 	approveAnswer?: OmpApprovalAnswer;
 	selectAnswer?: string | undefined;
 	confirmAnswer?: boolean;
@@ -278,10 +284,11 @@ function createMockUiContext(options?: {
 		ui,
 		hasUI: options?.hasUI ?? true,
 		cwd: options?.cwd ?? "/workspace/project-a",
-		model: { id: "gemini-4-neon", provider: DEFAULT_PROVIDER_ID },
+		model: { id: options?.modelId ?? "gemini-4-neon", provider: DEFAULT_PROVIDER_ID },
 		sessionManager: {
 			getSessionId: () => options?.sessionId ?? "sess-1",
 		},
+		...(options?.agent !== undefined ? { agent: options.agent } : {}),
 	};
 
 	return { ctx, notifications, statuses, approvePrompts, askDialogCalls };
@@ -855,5 +862,678 @@ describe("NxtPolicyAdapter (Optional Local Policy Hook)", () => {
 				modelFamily: "gemini",
 			}).allowed,
 		).toBe(false);
+	});
+});
+
+describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Login Stream, Shutdown)", () => {
+	test("loads cleanly when pi.getCommands() throws ExtensionRuntimeNotInitializedError during load", () => {
+		const rootDir = makeTempDir("omp-agy-runtime-init-");
+		const { runner } = createFakeRunner();
+		const fakeEngine = createFakeEngine();
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const harness = createMockOmpApi();
+		const throwingApi: OmpExtensionApi = {
+			...harness.api,
+			getCommands() {
+				const err = new Error(
+					"Extension runtime not initialized. Action methods cannot be called during extension loading.",
+				);
+				err.name = "ExtensionRuntimeNotInitializedError";
+				throw err;
+			},
+		};
+
+		expect(() => instance.register(throwingApi)).not.toThrow();
+		expect(harness.providers.has(DEFAULT_PROVIDER_ID)).toBe(true);
+		expect(harness.commands.has("agy")).toBe(true);
+		expect(harness.commands.has("antigravity")).toBe(true);
+
+		// Also remains clean when both getCommands() and alias registerCommand("antigravity") throw
+		const harness2 = createMockOmpApi();
+		const collidingApi: OmpExtensionApi = {
+			...harness2.api,
+			getCommands() {
+				const err = new Error("Extension runtime not initialized.");
+				err.name = "ExtensionRuntimeNotInitializedError";
+				throw err;
+			},
+			registerCommand(name, opts) {
+				if (name === "antigravity") {
+					throw new Error("Command /antigravity is already registered");
+				}
+				harness2.api.registerCommand(name, opts);
+			},
+		};
+
+		expect(() => instance.register(collidingApi)).not.toThrow();
+		expect(harness2.commands.has("agy")).toBe(true);
+		expect(harness2.commands.has("antigravity")).toBe(false);
+	});
+
+	test("propagates real OMP ctx.agent (including /tan clone depth 0) into AccountRouter and NxtPolicyAdapter", async () => {
+		const rootDir = makeTempDir("omp-agy-subagent-");
+		const { runner } = createFakeRunner();
+		const fakeEngine = createFakeEngine();
+
+		const nxtPolicy = new NxtPolicyAdapter({
+			providerId: DEFAULT_PROVIDER_ID,
+			billingPolicy: {
+				schema: "nxt.billing-policy.v1",
+				subscriptionProviders: [DEFAULT_PROVIDER_ID],
+				meteredProviders: ["google"],
+			},
+			subagentPolicy: {
+				schema: "nxt.subagent-model-policy.v1",
+				proibidos: [`${DEFAULT_PROVIDER_ID}/gemini-4-neon`],
+				foregroundProfileIds: ["default"],
+			},
+		});
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			policyAdapters: [nxtPolicy],
+			env: { HOME: rootDir },
+		});
+
+		// Register isolated subagent profile + role/depth routing rules
+		instance.profileStore.upsertProfile({
+			id: "research-pool",
+			label: "Research Pool",
+			kind: "agy-acp",
+			authMethod: "oauth-personal",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 1,
+			enabled: true,
+		});
+		const cfg = instance.profileStore.load();
+		cfg.rules.push(
+			{
+				id: "rule-researcher",
+				match: { agentRole: "researcher", taskDepth: "subagent" },
+				profileId: "research-pool",
+			},
+			{
+				id: "rule-subagent-generic",
+				match: { taskDepth: "subagent" },
+				profileId: "research-pool",
+			},
+		);
+		instance.profileStore.save(cfg);
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const startHandler = harness.events.get("session_start")?.[0];
+		expect(startHandler).toBeDefined();
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID)!;
+		const carbonModel: OmpModel = {
+			...provider.models.find(m => m.id === "gemini-4-carbon")!,
+			provider: DEFAULT_PROVIDER_ID,
+			api: DEFAULT_API_ID,
+		};
+
+		// 1. Real OMP 19.4.1 subagent identity: { kind: "sub", id: "sub-1", name: "researcher", depth: 1, parentId: "main-1" }
+		const subUi = createMockUiContext({
+			sessionId: "sess-sub-1",
+			cwd: "/workspace/sub",
+			modelId: "gemini-4-carbon",
+			agent: { kind: "sub", id: "sub-1", name: "researcher", depth: 1, parentId: "main-1" },
+		});
+		await startHandler?.({}, subUi.ctx);
+
+		const subStream = provider.streamSimple(
+			carbonModel,
+			{ messages: [{ role: "user", content: "research" }] },
+			{ sessionId: "sess-sub-1" },
+		);
+		await subStream.result();
+
+		const subMerged = fakeEngine.streamCalls.at(-1)?.options;
+		expect(subMerged?.agentRole).toBe("researcher");
+		expect(subMerged?.taskDepth).toBe(1);
+		expect(subMerged?.parentSessionId).toBe("main-1");
+		expect(subMerged?.cwd).toBe("/workspace/sub");
+
+		// Verify AccountRouter matches rule-researcher using forwarded hints
+		const subRoute = await instance.accountRouter.selectProfile({
+			sessionId: "sess-sub-1",
+			cwd: subMerged?.cwd,
+			modelId: "gemini-4-carbon",
+			modelFamily: "gemini",
+			agentRole: subMerged?.agentRole,
+			taskDepth: subMerged?.taskDepth,
+		});
+		expect(subRoute.ok).toBe(true);
+		if (subRoute.ok) {
+			expect(subRoute.profile.id).toBe("research-pool");
+			expect(subRoute.matchedRuleId).toBe("rule-researcher");
+		}
+
+		// Verify NxtPolicyAdapter blocks forbidden subagent model (gemini-4-neon) at forwarded depth=1
+		const blockedNeon = await instance.accountRouter.selectProfile({
+			sessionId: "sess-sub-blocked",
+			cwd: subMerged?.cwd,
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+			agentRole: subMerged?.agentRole,
+			taskDepth: subMerged?.taskDepth,
+		});
+		expect(blockedNeon.ok).toBe(false);
+		if (!blockedNeon.ok) {
+			expect(blockedNeon.message).toContain("taskDepth=1");
+		}
+
+		// 2. /tan clone identity: { kind: "sub", id: "tan-1", name: "sub", depth: 0, parentId: "main-1" }
+		const tanUi = createMockUiContext({
+			sessionId: "sess-tan-1",
+			cwd: "/workspace/tan",
+			modelId: "gemini-4-carbon",
+			agent: { kind: "sub", id: "tan-1", name: "sub", depth: 0, parentId: "main-1" },
+		});
+		await startHandler?.({}, tanUi.ctx);
+
+		const tanStream = provider.streamSimple(
+			carbonModel,
+			{ messages: [{ role: "user", content: "tan clone" }] },
+			{ sessionId: "sess-tan-1" },
+		);
+		await tanStream.result();
+
+		const tanMerged = fakeEngine.streamCalls.at(-1)?.options;
+		expect(tanMerged?.agentRole).toBe("sub");
+		expect(tanMerged?.taskDepth).toBe(1);
+		expect(tanMerged?.parentSessionId).toBe("main-1");
+
+		// Verify /tan clone ALSO triggers NxtPolicyAdapter subagent protection & subagent routing rule
+		const tanRoute = await instance.accountRouter.selectProfile({
+			sessionId: "sess-tan-1",
+			cwd: tanMerged?.cwd,
+			modelId: "gemini-4-carbon",
+			modelFamily: "gemini",
+			agentRole: tanMerged?.agentRole,
+			taskDepth: tanMerged?.taskDepth,
+		});
+		expect(tanRoute.ok).toBe(true);
+		if (tanRoute.ok) {
+			expect(tanRoute.profile.id).toBe("research-pool");
+			expect(tanRoute.matchedRuleId).toBe("rule-subagent-generic");
+		}
+
+		const tanBlockedNeon = await instance.accountRouter.selectProfile({
+			sessionId: "sess-tan-blocked",
+			cwd: tanMerged?.cwd,
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+			agentRole: tanMerged?.agentRole,
+			taskDepth: tanMerged?.taskDepth,
+		});
+		expect(tanBlockedNeon.ok).toBe(false);
+		if (!tanBlockedNeon.ok) {
+			expect(tanBlockedNeon.message).toContain("taskDepth=1");
+		}
+
+		// 3. End-to-end with REAL AntigravityEngine: subagent requesting forbidden model fails closed via NxtPolicyAdapter!
+		const realEngineExt = createAntigravityExtension({
+			rootDir: makeTempDir("omp-agy-real-subagent-"),
+			runner,
+			disableAutoNxtPolicy: true,
+			policyAdapters: [nxtPolicy],
+			env: { HOME: rootDir },
+		});
+		const realHarness = createMockOmpApi();
+		realEngineExt.register(realHarness.api);
+		await realHarness.events.get("session_start")?.[0]?.({}, tanUi.ctx);
+		const realProvider = realHarness.providers.get(DEFAULT_PROVIDER_ID)!;
+		const neonModel: OmpModel = {
+			...realProvider.models.find(m => m.id === "gemini-4-neon")!,
+			provider: DEFAULT_PROVIDER_ID,
+			api: DEFAULT_API_ID,
+		};
+		const blockedStream = realProvider.streamSimple(
+			neonModel,
+			{ messages: [{ role: "user", content: "should be blocked by subagent policy" }] },
+			{ sessionId: "sess-tan-1" },
+		);
+		const blockedMsg = await blockedStream.result();
+		expect(blockedMsg.stopReason).toBe("error");
+		expect(blockedMsg.errorMessage).toContain("taskDepth=1");
+
+		// 4. Verify /agy routing and /agy status resolve ctx.agent.name + /tan depth=1
+		const agyCmd = harness.commands.get("agy")!;
+		await agyCmd.handler("routing", subUi.ctx);
+		expect(subUi.notifications.at(-1)?.message).toContain("Effective profile: research-pool");
+		expect(subUi.notifications.at(-1)?.message).toContain("Agent: researcher (depth=1)");
+
+		await agyCmd.handler("status", tanUi.ctx);
+		expect(tanUi.notifications.at(-1)?.message).toContain("Active profile: research-pool");
+		expect(tanUi.notifications.at(-1)?.message).toContain("Agent: sub (depth=1)");
+
+		expect(resolveAgentRoutingHints({ kind: "main", id: "main-1", name: "main", depth: 0 })).toEqual({
+			agentRole: "main",
+			taskDepth: 0,
+		});
+	});
+
+	test("maintains isolated sessionContexts for concurrent main + subagent sessions without clobbering UI or agent identity", async () => {
+		const rootDir = makeTempDir("omp-agy-concurrent-ctx-");
+		const { runner } = createFakeRunner();
+		const fakeEngine = createFakeEngine();
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const startHandler = harness.events.get("session_start")?.[0];
+		const shutdownHandler = harness.events.get("session_shutdown")?.[0];
+		expect(startHandler).toBeDefined();
+		expect(shutdownHandler).toBeDefined();
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID)!;
+		const model: OmpModel = {
+			...provider.models[0]!,
+			provider: DEFAULT_PROVIDER_ID,
+			api: DEFAULT_API_ID,
+		};
+
+		const mainUi = createMockUiContext({
+			sessionId: "sess-main",
+			cwd: "/workspace/main-repo",
+			hasUI: true,
+			approveAnswer: "once",
+			agent: { kind: "main", id: "main-1", name: "main", depth: 0 },
+		});
+		const subUi = createMockUiContext({
+			sessionId: "sess-sub",
+			cwd: "/workspace/sub-worktree",
+			hasUI: false,
+			agent: { kind: "sub", id: "sub-1", name: "researcher", depth: 1, parentId: "main-1" },
+		});
+
+		await startHandler?.({}, mainUi.ctx);
+		await startHandler?.({}, subUi.ctx);
+
+		// Concurrent streams must receive their own isolated agentRole, taskDepth, parentSessionId, and cwd
+		const mainStream = provider.streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "main turn" }] },
+			{ sessionId: "sess-main" },
+		);
+		const subStream = provider.streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "sub turn" }] },
+			{ sessionId: "sess-sub" },
+		);
+		await Promise.all([mainStream.result(), subStream.result()]);
+		await Bun.sleep(5);
+
+		expect(fakeEngine.streamCalls).toHaveLength(2);
+		expect(fakeEngine.streamCalls[0]?.options).toMatchObject({
+			sessionId: "sess-main",
+			cwd: "/workspace/main-repo",
+			agentRole: "main",
+			taskDepth: 0,
+		});
+		expect(fakeEngine.streamCalls[0]?.options?.parentSessionId).toBeUndefined();
+
+		expect(fakeEngine.streamCalls[1]?.options).toMatchObject({
+			sessionId: "sess-sub",
+			cwd: "/workspace/sub-worktree",
+			agentRole: "researcher",
+			taskDepth: 1,
+			parentSessionId: "main-1",
+		});
+
+		// Permission resolution routes to each session's own UI: subagent (hasUI=false) fails closed, main approves!
+		const permReq = {
+			sessionId: "agy-1",
+			toolCall: { toolCallId: "tc-1", title: "Run command", kind: "bash" },
+			options: [{ optionId: "allow-1", name: "Allow", kind: "allow_once" }],
+		};
+		const subPerm = await instance.resolvePermission(permReq, {
+			sessionId: "sess-sub",
+			profileId: "default",
+			approvalMode: "default",
+		});
+		expect(subPerm).toEqual({ outcome: { outcome: "cancelled" } });
+		expect(mainUi.approvePrompts).toHaveLength(0);
+
+		const mainPerm = await instance.resolvePermission(permReq, {
+			sessionId: "sess-main",
+			profileId: "default",
+			approvalMode: "default",
+		});
+		expect(mainPerm).toEqual({ outcome: { outcome: "selected", optionId: "allow-1" } });
+		expect(mainUi.approvePrompts).toHaveLength(1);
+
+		// Shutting down the subagent cleans up its status bar WITHOUT tearing down engine while main is active!
+		await shutdownHandler?.({}, subUi.ctx);
+		expect(subUi.statuses.at(-1)).toEqual({ key: STATUS_BAR_KEY, text: undefined });
+		expect(fakeEngine.shutdownCalls).toBe(0);
+
+		// Main can still stream after subagent shutdown with its intact context
+		const mainStream2 = provider.streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "main turn 2" }] },
+			{ sessionId: "sess-main" },
+		);
+		await mainStream2.result();
+		expect(fakeEngine.streamCalls[2]?.options).toMatchObject({
+			sessionId: "sess-main",
+			cwd: "/workspace/main-repo",
+			agentRole: "main",
+			taskDepth: 0,
+		});
+
+		// Shutting down main tears down the engine cleanly
+		await shutdownHandler?.({}, mainUi.ctx);
+		expect(fakeEngine.shutdownCalls).toBe(1);
+		expect(mainUi.statuses.at(-1)).toEqual({ key: STATUS_BAR_KEY, text: undefined });
+	});
+
+	test("/agy logout <isolatedId> evicts live pooled host and deletes isolated directory on disk", async () => {
+		const rootDir = makeTempDir("omp-agy-logout-");
+		const { runner } = createFakeRunner();
+		const fakeEngine = createFakeEngine();
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			platform: "linux",
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const evictedCalls: Array<{ profileId: string; forceKillMs?: number }> = [];
+		const callOrder: string[] = [];
+
+		// Attach a spyable evictProfile method to hostPool without touching real core files
+		const hostPoolWithSpy = instance.hostPool as typeof instance.hostPool & {
+			evictProfile?: (profileId: string, forceKillMs?: number) => Promise<void>;
+		};
+		const origEvict = hostPoolWithSpy.evictProfile?.bind(hostPoolWithSpy);
+		hostPoolWithSpy.evictProfile = async (profileId: string, forceKillMs?: number) => {
+			callOrder.push("evictProfile");
+			evictedCalls.push({ profileId, forceKillMs });
+			await origEvict?.(profileId, forceKillMs);
+		};
+
+		const origRemove = instance.profileStore.removeProfile.bind(instance.profileStore);
+		instance.profileStore.removeProfile = (id, opts) => {
+			callOrder.push("removeProfile");
+			return origRemove(id, opts);
+		};
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const agyCmd = harness.commands.get("agy")!;
+		const uiMock = createMockUiContext({ sessionId: "sess-logout" });
+
+		// Create isolated profile & populate isolated directory on disk
+		await agyCmd.handler("login work --isolated --method oauth-business", uiMock.ctx);
+		const isolatedRoot = path.join(rootDir, "profiles", "work");
+		const sentinelFile = path.join(isolatedRoot, ".gemini", "antigravity-cli", "sentinel.txt");
+		fs.writeFileSync(sentinelFile, "isolated-state");
+		expect(fs.existsSync(isolatedRoot)).toBe(true);
+		expect(fs.existsSync(sentinelFile)).toBe(true);
+
+		// Pin session to work, then run /agy logout work
+		await agyCmd.handler("use work", uiMock.ctx);
+		await agyCmd.handler("logout work", uiMock.ctx);
+
+		const logoutMsg = uiMock.notifications.at(-1)!;
+		expect(logoutMsg.type).toBe("info");
+		expect(logoutMsg.message).toContain("deleted its isolated profile directory");
+		expect(evictedCalls).toEqual([{ profileId: "work", forceKillMs: 1_000 }]);
+		expect(callOrder).toEqual(["evictProfile", "removeProfile"]);
+		expect(instance.profileStore.getProfile("work")).toBeUndefined();
+		expect(instance.accountRouter.getSessionPin("sess-logout")).toBeUndefined();
+		expect(fs.existsSync(isolatedRoot)).toBe(false);
+	});
+
+	test("/agy login streams sanitized, throttled live output including full OAuth URLs", async () => {
+		const uiMock = createMockUiContext({ sessionId: "sess-login-stream" });
+		let now = 1_000;
+		const longAuthUrl =
+			"https://accounts.google.com/o/oauth2/v2/auth?client_id=example-client&redirect_uri=http%3A%2F%2Flocalhost%3A43210%2Fcallback&response_type=code&scope=openid%20email%20profile&state=abcdefghijklmnop1234567890";
+
+		const deps: AgyCommandDeps = {
+			providerId: DEFAULT_PROVIDER_ID,
+			binaryPath: "agy",
+			profileStore: {
+				load: () => ({
+					version: 1,
+					defaultProfileId: "default",
+					profiles: [],
+					rules: [],
+				}),
+				save: () => {},
+				getProfile: () => undefined,
+				listProfiles: () => [],
+				upsertProfile: p => p,
+				removeProfile: () => true,
+				checkMacOsKeychainSafety: () => ({ safe: true }),
+				async runOfficialLogin(_id, options) {
+					expect(typeof options.onOutput).toBe("function");
+					options.onOutput?.("\x1b[32mStarting auth\x1b[0m\tBearer supersecrettoken123456\n");
+					now += 10;
+					// Urgent auth URL must notify immediately (not truncated at 120 chars!)
+					options.onOutput?.(`Open URL: ${longAuthUrl}\n`);
+					now += 10;
+					// Rapid non-URL chunks within 200ms window are coalesced instead of spamming
+					options.onOutput?.("Waiting for callback 1\n");
+					now += 10;
+					options.onOutput?.("Waiting for callback 2\n");
+					return { ok: true, exitCode: 0 };
+				},
+			},
+			accountRouter: {
+				pinSession: () => {},
+				unpinSession: () => true,
+				getSessionPin: () => undefined,
+				getCooldowns: () => [],
+				bindWorkspace: () => {},
+				inspectEffectiveRule: () => undefined,
+			},
+			usageService: {
+				fetchProfileQuota: async () => null,
+				getCached: () => undefined,
+			},
+			hostPool: {
+				stats: () => ({}),
+			},
+			getStepDisplay: () => "inline",
+			setStepDisplay: () => {},
+			nowMs: () => now,
+		};
+
+		const result = await executeAgyCommand("login work --isolated", uiMock.ctx, deps);
+		expect(result.ok).toBe(true);
+		// 3 streamed notifications: initial chunk, immediate URL chunk, coalesced final chunk
+		expect(uiMock.notifications).toHaveLength(3);
+		expect(uiMock.notifications[0]?.message).toBe("Starting auth  Bearer <redacted>");
+		expect(uiMock.notifications[1]?.message).toBe(`Open URL: ${longAuthUrl}`);
+		expect(uiMock.notifications[2]?.message).toBe("Waiting for callback 1\nWaiting for callback 2");
+	});
+
+	test("session_shutdown bounds hung engine.shutdown() cleanly within OMP 2s cap", async () => {
+		const rootDir = makeTempDir("omp-agy-shutdown-cap-");
+		const { runner } = createFakeRunner();
+		let resolveHungShutdown: (() => void) | undefined;
+		let shutdownStarted = false;
+
+		const hangingEngine: AntigravityEngineLike = {
+			streamSimple: createFakeEngine().engine.streamSimple,
+			shutdown() {
+				shutdownStarted = true;
+				return new Promise<void>(resolve => {
+					resolveHungShutdown = resolve;
+				});
+			},
+		};
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			engine: hangingEngine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const uiMock = createMockUiContext({ sessionId: "sess-hang" });
+		await harness.events.get("session_start")?.[0]?.({}, uiMock.ctx);
+
+		const startedAt = Date.now();
+		await harness.events.get("session_shutdown")?.[0]?.({}, uiMock.ctx);
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(shutdownStarted).toBe(true);
+		expect(elapsedMs).toBeGreaterThanOrEqual(1_500);
+		expect(elapsedMs).toBeLessThan(1_950);
+		expect(uiMock.statuses.at(-1)).toEqual({ key: STATUS_BAR_KEY, text: undefined });
+
+		// Release the background shutdown promise cleanly
+		resolveHungShutdown?.();
+	});
+
+	test("updates status bar overflow badge immediately on onNotice when overflowFrom is emitted", async () => {
+		const rootDir = makeTempDir("omp-agy-overflow-notice-");
+		const { runner } = createFakeRunner();
+		const fixedClock: Clock = { now: () => Date.parse("2026-12-02T19:00:00Z") };
+
+		// Create a minimal AcpHostPool-compatible stub that triggers an immediate deceptive 429 on default
+		// and succeeds on work so real AntigravityEngine fires #notifyOverflow (passing overflowFrom)
+		let acquiredCount = 0;
+		const fakeHostPool = {
+			stats: () => ({ totalHosts: 0, aliveHosts: 0, activeHosts: 0, totalInFlight: 0, totalQueued: 0, queuedRequests: 0, profiles: [] }),
+			async acquire(params: { profile: AccountProfile; handlers?: { onSessionUpdate?: (u: unknown) => void } }) {
+				acquiredCount += 1;
+				let boundHandlers: { onSessionUpdate?: (u: unknown) => void } | undefined = params.handlers;
+				return {
+					profileId: params.profile.id,
+					bindSession(_id: string, handlers?: { onSessionUpdate?: (u: unknown) => void }) {
+						if (handlers) boundHandlers = handlers;
+						return () => {};
+					},
+					release() {},
+					client: {
+						alive: true,
+						async authenticate() {},
+						async sessionNew() {
+							return { sessionId: `agy-${acquiredCount}`, configOptions: [] };
+						},
+						async sessionLoad() {
+							return { sessionId: `agy-${acquiredCount}`, configOptions: [] };
+						},
+						async sessionResume() {
+							return { sessionId: `agy-${acquiredCount}`, configOptions: [] };
+						},
+						async sessionSetConfigOption() {
+							return [];
+						},
+						async sessionSetMode() {},
+						async sessionPrompt() {
+							if (params.profile.id === "default") {
+								boundHandlers?.onSessionUpdate?.({
+									kind: "agent_message_chunk",
+									sessionId: `agy-${acquiredCount}`,
+									text: "⚠ Individual quota reached. Resets in 2 hours.",
+								});
+								return { stopReason: "end_turn" };
+							}
+							// Before returning from work's prompt, the overflow onNotice must already have fired!
+							boundHandlers?.onSessionUpdate?.({
+								kind: "agent_message_chunk",
+								sessionId: `agy-${acquiredCount}`,
+								text: "Completed on overflow profile.",
+							});
+							return { stopReason: "end_turn" };
+						},
+						async sessionCancel() {},
+						async sessionClose() {},
+						async close() {},
+					},
+				};
+			},
+			async applySessionConfig() {
+				return { configOptions: [] };
+			},
+			async shutdownAll() {},
+		};
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			clock: fixedClock,
+			hostPool: fakeHostPool as unknown as import("../src/core/acp-host-pool.ts").AcpHostPool,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		instance.profileStore.upsertProfile({
+			id: "work",
+			label: "Work",
+			kind: "agy-acp",
+			authMethod: "oauth-business",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 1,
+			enabled: true,
+		});
+		const cfg = instance.profileStore.load();
+		cfg.rules.push({
+			id: "rule-default-overflow",
+			match: { modelFamily: "gemini" },
+			profileId: "default",
+			overflow: ["work"],
+			notifyOnOverflow: true,
+		});
+		instance.profileStore.save(cfg);
+
+		const harness = createMockOmpApi();
+		instance.register(harness.api);
+		const uiMock = createMockUiContext({ sessionId: "sess-overflow" });
+		await harness.events.get("session_start")?.[0]?.({}, uiMock.ctx);
+
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID)!;
+		const model: OmpModel = {
+			...provider.models[0]!,
+			provider: DEFAULT_PROVIDER_ID,
+			api: DEFAULT_API_ID,
+		};
+
+		let badgeDuringStream: string | undefined;
+		const stream = provider.streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "trigger overflow" }] },
+			{ sessionId: "sess-overflow" },
+		);
+		for await (const ev of stream) {
+			if (ev.type === "text_delta") {
+				badgeDuringStream = uiMock.statuses.at(-1)?.text;
+			}
+		}
+
+		// Status bar MUST already show [work · overflow] mid-stream (via onNotice), BEFORE stream.result()!
+		expect(badgeDuringStream).toBe("[work · overflow]");
+		expect(uiMock.notifications.some(n => n.type === "warning" && n.message.includes('overflow profile "work"'))).toBe(true);
 	});
 });

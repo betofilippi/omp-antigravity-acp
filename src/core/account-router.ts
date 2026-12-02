@@ -24,6 +24,7 @@ import type {
 	Clock,
 	CooldownEntry,
 	CooldownScope,
+	CooldownState,
 	ModelFamily,
 	ProfilesConfigFile,
 	QuotaBucket,
@@ -44,13 +45,26 @@ const DEFAULT_PROVIDER_ID = "antigravity-native";
 const BACKOFF_STEPS_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000];
 const MIN_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 300_000;
+const DEFAULT_HALF_OPEN_PROBE_TTL_MS = 5 * 60_000;
 const RESERVE_EPSILON = 1e-9;
 const TOS_REASON_PREFIX = "tos_violation:";
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
+const VALID_COOLDOWN_STATES: ReadonlySet<string> = new Set<CooldownState>([
+	"healthy",
+	"reserve_soft",
+	"cooldown_timed",
+	"half_open",
+	"auth_required",
+]);
+
 const SYSTEM_CLOCK: Clock = {
 	now: () => Date.now(),
 };
+
+export interface TrackedCooldownEntry extends CooldownEntry {
+	halfOpenProbeStartedAtMs?: number;
+}
 
 export interface AccountRouterOptions {
 	profileStore: ProfileStore;
@@ -62,6 +76,8 @@ export interface AccountRouterOptions {
 	statePath?: string;
 	/** Optional deterministic PRNG returning [0, 1) for backoff jitter testing. */
 	random?: () => number;
+	/** Maximum lifetime for an in-flight half-open probe before automatic expiry (default 5m). */
+	halfOpenProbeTtlMs?: number;
 }
 
 export interface SessionPinRecord {
@@ -127,8 +143,9 @@ export class AccountRouter {
 	readonly #logger?: BridgeLogger;
 	readonly #statePath: string;
 	readonly #random: () => number;
+	readonly #halfOpenProbeTtlMs: number;
 
-	readonly #cooldowns = new Map<string, CooldownEntry>();
+	readonly #cooldowns = new Map<string, TrackedCooldownEntry>();
 	readonly #sessionPins = new Map<string, SessionPinRecord>();
 	readonly #softReserveActive = new Set<string>();
 
@@ -143,6 +160,12 @@ export class AccountRouter {
 			? path.resolve(options.statePath)
 			: path.join(this.#profileStore.rootDir, "router-state.json");
 		this.#random = options.random ?? Math.random;
+		this.#halfOpenProbeTtlMs =
+			typeof options.halfOpenProbeTtlMs === "number" &&
+			Number.isFinite(options.halfOpenProbeTtlMs) &&
+			options.halfOpenProbeTtlMs > 0
+				? options.halfOpenProbeTtlMs
+				: DEFAULT_HALF_OPEN_PROBE_TTL_MS;
 	}
 
 	get statePath(): string {
@@ -583,9 +606,9 @@ export class AccountRouter {
 		return healed;
 	}
 
-	getCooldowns(profileId?: string): CooldownEntry[] {
+	getCooldowns(profileId?: string): TrackedCooldownEntry[] {
 		this.#advanceExpiredCooldowns(this.#clock.now());
-		const out: CooldownEntry[] = [];
+		const out: TrackedCooldownEntry[] = [];
 		for (const entry of this.#cooldowns.values()) {
 			if (profileId !== undefined && entry.profileId !== profileId) continue;
 			out.push({ ...entry });
@@ -758,11 +781,19 @@ export class AccountRouter {
 			for (const entry of state.cooldowns) {
 				if (!entry || typeof entry !== "object") continue;
 				if (typeof entry.profileId !== "string" || typeof entry.scope !== "string") continue;
+				if (typeof entry.state !== "string" || !VALID_COOLDOWN_STATES.has(entry.state)) {
+					this.#logger?.warn("Ignoring persisted cooldown entry with invalid state", {
+						profileId: entry.profileId,
+						scope: entry.scope,
+						state: String(entry.state),
+					});
+					continue;
+				}
 				const key = cooldownKey(entry.profileId, entry.scope);
-				const incoming: CooldownEntry = {
+				const incoming: TrackedCooldownEntry = {
 					profileId: entry.profileId,
 					scope: entry.scope,
-					state: entry.state,
+					state: entry.state as CooldownState,
 					untilMs: typeof entry.untilMs === "number" && Number.isFinite(entry.untilMs) ? entry.untilMs : undefined,
 					consecutiveErrors:
 						typeof entry.consecutiveErrors === "number" && Number.isFinite(entry.consecutiveErrors)
@@ -977,19 +1008,33 @@ export class AccountRouter {
 				}
 				entry.state = "half_open";
 				entry.halfOpenProbeInFlight = false;
+				entry.halfOpenProbeStartedAtMs = undefined;
 				entry.updatedAtMs = nowMs;
 			}
 
 			if (entry.state === "half_open") {
 				if (entry.halfOpenProbeInFlight) {
-					return {
-						hardBlocked: true,
-						tosBlocked: false,
-						softReserveHit: false,
-						halfOpenScopes: [],
-						reason: `half-open probe already in flight on ${scope}`,
-						resetAtMs: entry.untilMs,
-					};
+					const startedAt = entry.halfOpenProbeStartedAtMs ?? entry.updatedAtMs;
+					if (nowMs - startedAt >= this.#halfOpenProbeTtlMs) {
+						this.#logger?.warn("Half-open probe TTL expired; releasing stale probe lock", {
+							profileId: entry.profileId,
+							scope: entry.scope,
+							elapsedMs: nowMs - startedAt,
+							ttlMs: this.#halfOpenProbeTtlMs,
+						});
+						entry.halfOpenProbeInFlight = false;
+						entry.halfOpenProbeStartedAtMs = undefined;
+						entry.updatedAtMs = nowMs;
+					} else {
+						return {
+							hardBlocked: true,
+							tosBlocked: false,
+							softReserveHit: false,
+							halfOpenScopes: [],
+							reason: `half-open probe already in flight on ${scope}`,
+							resetAtMs: startedAt + this.#halfOpenProbeTtlMs,
+						};
+					}
 				}
 				halfOpenScopes.push(scope);
 			}
@@ -1087,6 +1132,7 @@ export class AccountRouter {
 			const entry = this.#cooldowns.get(cooldownKey(params.profile.id, scope));
 			if (entry && entry.state === "half_open") {
 				entry.halfOpenProbeInFlight = true;
+				entry.halfOpenProbeStartedAtMs = nowMs;
 				entry.updatedAtMs = nowMs;
 			}
 		}
@@ -1155,7 +1201,21 @@ export class AccountRouter {
 			if (entry.state === "cooldown_timed" && entry.untilMs !== undefined && nowMs >= entry.untilMs) {
 				entry.state = "half_open";
 				entry.halfOpenProbeInFlight = false;
+				entry.halfOpenProbeStartedAtMs = undefined;
 				entry.updatedAtMs = nowMs;
+			} else if (entry.state === "half_open" && entry.halfOpenProbeInFlight) {
+				const startedAt = entry.halfOpenProbeStartedAtMs ?? entry.updatedAtMs;
+				if (nowMs - startedAt >= this.#halfOpenProbeTtlMs) {
+					this.#logger?.warn("Half-open probe TTL expired; releasing stale probe lock", {
+						profileId: entry.profileId,
+						scope: entry.scope,
+						elapsedMs: nowMs - startedAt,
+						ttlMs: this.#halfOpenProbeTtlMs,
+					});
+					entry.halfOpenProbeInFlight = false;
+					entry.halfOpenProbeStartedAtMs = undefined;
+					entry.updatedAtMs = nowMs;
+				}
 			}
 		}
 	}
@@ -1168,6 +1228,7 @@ export class AccountRouter {
 			const entry = this.#cooldowns.get(cooldownKey(profileId, scope));
 			if (entry && entry.state === "half_open" && entry.halfOpenProbeInFlight) {
 				entry.halfOpenProbeInFlight = false;
+				entry.halfOpenProbeStartedAtMs = undefined;
 				entry.updatedAtMs = this.#clock.now();
 			}
 		}
@@ -1205,7 +1266,7 @@ export class AccountRouter {
 		return undefined;
 	}
 
-	#mergeCooldownLongestWins(key: string, incoming: CooldownEntry): void {
+	#mergeCooldownLongestWins(key: string, incoming: TrackedCooldownEntry): void {
 		const existing = this.#cooldowns.get(key);
 		if (!existing) {
 			this.#cooldowns.set(key, incoming);
@@ -1229,6 +1290,7 @@ export class AccountRouter {
 
 		const maxUntil = maxDefined(existing.untilMs, incoming.untilMs);
 		const useCooldownTimed = existing.state === "cooldown_timed" || incoming.state === "cooldown_timed";
+		const keepProbe = !useCooldownTimed && existing.halfOpenProbeInFlight === true;
 		this.#cooldowns.set(key, {
 			profileId: existing.profileId,
 			scope: existing.scope,
@@ -1237,7 +1299,10 @@ export class AccountRouter {
 			consecutiveErrors: Math.max(existing.consecutiveErrors, incoming.consecutiveErrors),
 			reason: (incoming.untilMs ?? 0) >= (existing.untilMs ?? 0) ? (incoming.reason ?? existing.reason) : existing.reason,
 			updatedAtMs: Math.max(existing.updatedAtMs, incoming.updatedAtMs),
-			halfOpenProbeInFlight: existing.halfOpenProbeInFlight === true,
+			halfOpenProbeInFlight: keepProbe,
+			...(keepProbe && existing.halfOpenProbeStartedAtMs !== undefined
+				? { halfOpenProbeStartedAtMs: existing.halfOpenProbeStartedAtMs }
+				: {}),
 		});
 	}
 }

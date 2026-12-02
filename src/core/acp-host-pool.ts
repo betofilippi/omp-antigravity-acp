@@ -139,6 +139,7 @@ interface SemaphoreWaiter {
 interface ProfileHostEntry {
 	profileId: string;
 	client?: AcpClient;
+	pendingClient?: AcpClient;
 	starting?: Promise<AcpClient>;
 	processPerSession: boolean;
 	inFlight: number;
@@ -149,6 +150,8 @@ interface ProfileHostEntry {
 	idleTimer?: Timer;
 	startedAtMs?: number;
 	lastUsedAtMs?: number;
+	evicted: boolean;
+	generation: number;
 }
 
 function createAbortError(message: string): Error {
@@ -256,7 +259,10 @@ export class AcpHostPool {
 	#logger?: BridgeLogger;
 	#idleEvictMs: number;
 	#hosts = new Map<string, ProfileHostEntry>();
+	#evicting = new Map<string, Promise<void>>();
 	#shuttingDown = false;
+	#shutdownGeneration = 0;
+	#activeShutdowns = 0;
 
 	constructor(options: AcpHostPoolOptions) {
 		this.#options = options;
@@ -294,6 +300,13 @@ export class AcpHostPool {
 		let client: AcpClient;
 		try {
 			client = await this.#ensureAliveClient(entry, params.profile, params.cwd, needsProcessPerSession);
+			if (this.#shuttingDown || entry.evicted) {
+				throw new Error(
+					this.#shuttingDown
+						? "AcpHostPool shut down during host startup."
+						: `ACP host for profile "${params.profile.id}" was evicted during startup.`,
+				);
+			}
 			if (params.signal?.aborted) {
 				throw createAbortError("ACP host acquire aborted during host startup.");
 			}
@@ -574,34 +587,128 @@ export class AcpHostPool {
 		};
 	}
 
-	/** Gracefully terminate all pooled `agy acp` hosts and reject queued waiters. */
-	async shutdownAll(forceKillMs = 3_000): Promise<void> {
-		this.#shuttingDown = true;
-		const closeTasks: Promise<void>[] = [];
-
-		for (const entry of this.#hosts.values()) {
-			this.#clearIdleTimer(entry);
-			const waiters = entry.waitQueue.splice(0);
-			for (const waiter of waiters) {
-				if (waiter.signal && waiter.onAbort) {
-					waiter.signal.removeEventListener("abort", waiter.onAbort);
-				}
-				waiter.reject(new Error("AcpHostPool shut down while request was queued."));
+	/**
+	 * Close and remove any pooled host for `profileId`, including any in-flight
+	 * cold start or upgrade, rejecting queued waiters cleanly.
+	 */
+	public async evictProfile(profileId: string, forceKillMs = 1_200): Promise<void> {
+		const previousEvict = this.#evicting.get(profileId);
+		const entry = this.#hosts.get(profileId);
+		if (!entry) {
+			if (previousEvict) {
+				await previousEvict;
 			}
-			entry.sessionHandlers.clear();
-			entry.ompToAgySession.clear();
-			entry.inFlight = 0;
-
-			const client = entry.client;
-			entry.client = undefined;
-			if (client) {
-				closeTasks.push(client.close(forceKillMs));
-			}
+			return;
 		}
 
+		this.#hosts.delete(profileId);
+		const closeTasks = this.#teardownEntry(
+			entry,
+			forceKillMs,
+			`ACP host for profile "${profileId}" was evicted.`,
+		);
+		if (previousEvict) {
+			closeTasks.push(previousEvict);
+		}
+
+		const evictPromise = Promise.allSettled(closeTasks).then(() => {});
+		this.#evicting.set(profileId, evictPromise);
+		try {
+			await evictPromise;
+		} finally {
+			if (this.#evicting.get(profileId) === evictPromise) {
+				this.#evicting.delete(profileId);
+			}
+		}
+	}
+
+	/** Gracefully terminate all pooled `agy acp` hosts and reject queued waiters. */
+	async shutdownAll(forceKillMs = 1_200): Promise<void> {
+		this.#shutdownGeneration += 1;
+		this.#activeShutdowns += 1;
+		this.#shuttingDown = true;
+
+		const entries = [...this.#hosts.values()];
 		this.#hosts.clear();
-		await Promise.allSettled(closeTasks);
-		this.#shuttingDown = false;
+
+		const closeTasks: Promise<void>[] = [];
+		for (const entry of entries) {
+			closeTasks.push(
+				...this.#teardownEntry(
+					entry,
+					forceKillMs,
+					"AcpHostPool shut down while request was queued.",
+				),
+			);
+		}
+		for (const evictTask of this.#evicting.values()) {
+			closeTasks.push(evictTask);
+		}
+
+		try {
+			await Promise.allSettled(closeTasks);
+		} finally {
+			this.#activeShutdowns = Math.max(0, this.#activeShutdowns - 1);
+			this.#shuttingDown = this.#activeShutdowns > 0;
+		}
+	}
+
+	#teardownEntry(entry: ProfileHostEntry, forceKillMs: number, waiterMessage: string): Promise<void>[] {
+		entry.evicted = true;
+		entry.generation += 1;
+		this.#clearIdleTimer(entry);
+
+		const waiters = entry.waitQueue.splice(0);
+		for (const waiter of waiters) {
+			if (waiter.signal && waiter.onAbort) {
+				waiter.signal.removeEventListener("abort", waiter.onAbort);
+			}
+			waiter.reject(new Error(waiterMessage));
+		}
+		entry.sessionHandlers.clear();
+		entry.ompToAgySession.clear();
+		entry.inFlight = 0;
+
+		const closeTasks: Promise<void>[] = [];
+
+		const client = entry.client;
+		entry.client = undefined;
+		if (client) {
+			closeTasks.push(client.close(forceKillMs));
+		}
+
+		const pendingClient = entry.pendingClient;
+		entry.pendingClient = undefined;
+		if (pendingClient && pendingClient !== client) {
+			closeTasks.push(pendingClient.close(forceKillMs));
+		}
+
+		const starting = entry.starting;
+		if (starting) {
+			closeTasks.push(
+				starting.then(
+					startedClient => startedClient.close(forceKillMs),
+					async () => {
+						const latePending = entry.pendingClient;
+						entry.pendingClient = undefined;
+						if (latePending && latePending !== client && latePending !== pendingClient) {
+							await latePending.close(forceKillMs);
+						}
+					},
+				),
+			);
+		}
+
+		return closeTasks;
+	}
+
+	#isEntryInvalidated(entry: ProfileHostEntry, poolGen: number, entryGen: number): boolean {
+		return (
+			this.#shuttingDown ||
+			poolGen !== this.#shutdownGeneration ||
+			entry.evicted ||
+			entry.generation !== entryGen
+		);
 	}
 
 	#getOrCreateEntry(profile: AccountProfile): ProfileHostEntry {
@@ -618,6 +725,8 @@ export class AcpHostPool {
 				waitQueue: [],
 				sessionHandlers: new Map<string, AcpSessionHandlers>(),
 				ompToAgySession: new Map<string, string>(),
+				evicted: false,
+				generation: 0,
 			};
 			this.#hosts.set(profile.id, entry);
 		}
@@ -659,6 +768,10 @@ export class AcpHostPool {
 	}
 
 	#releaseSemaphoreSlot(entry: ProfileHostEntry): void {
+		if (entry.evicted) {
+			entry.inFlight = 0;
+			return;
+		}
 		if (entry.inFlight > 0) {
 			entry.inFlight -= 1;
 		}
@@ -688,30 +801,59 @@ export class AcpHostPool {
 		cwd: string,
 		needsProcessPerSession: boolean,
 	): Promise<AcpClient> {
-		// If a live host already exists without `--process-per-session`, upgrade it
-		// cleanly only when no other turn is in flight (never spawn a second host
-		// against the same profile dir!).
-		if (
-			entry.client?.alive &&
-			needsProcessPerSession &&
-			!entry.processPerSession &&
-			entry.inFlight === 1 &&
-			!entry.starting
-		) {
-			const previous = entry.client;
-			entry.client = undefined;
-			await previous.close(1_500);
-		}
-
-		if (entry.client?.alive) {
-			return entry.client;
+		if (this.#shuttingDown || entry.evicted) {
+			throw new Error(
+				this.#shuttingDown
+					? "AcpHostPool is shutting down."
+					: `ACP host for profile "${entry.profileId}" was evicted.`,
+			);
 		}
 
 		if (entry.starting) {
 			return entry.starting;
 		}
 
-		const startPromise = this.#spawnProfileHost(entry, profile, cwd, needsProcessPerSession);
+		// If a live host already exists without `--process-per-session`, upgrade it
+		// cleanly only when no other turn is in flight, and wrap close + spawn
+		// atomically inside `entry.starting` so concurrent `acquire()` calls NEVER
+		// spawn a second host against the same profile dir (`#1884`).
+		const shouldUpgrade = Boolean(
+			entry.client?.alive &&
+				needsProcessPerSession &&
+				!entry.processPerSession &&
+				entry.inFlight === 1,
+		);
+
+		if (entry.client?.alive && !shouldUpgrade) {
+			return entry.client;
+		}
+
+		const previous = shouldUpgrade ? entry.client : undefined;
+		if (shouldUpgrade) {
+			entry.client = undefined;
+		}
+
+		const poolGen = this.#shutdownGeneration;
+		const entryGen = entry.generation;
+
+		const startPromise = (async (): Promise<AcpClient> => {
+			const priorEvict = this.#evicting.get(profile.id);
+			if (priorEvict) {
+				await priorEvict;
+			}
+			if (previous) {
+				await previous.close(1_200);
+			}
+			if (this.#isEntryInvalidated(entry, poolGen, entryGen)) {
+				throw new Error(
+					this.#shuttingDown || poolGen !== this.#shutdownGeneration
+						? "AcpHostPool shut down during host startup."
+						: `ACP host for profile "${entry.profileId}" was evicted during startup.`,
+				);
+			}
+			return this.#spawnProfileHost(entry, profile, cwd, needsProcessPerSession, poolGen, entryGen);
+		})();
+
 		entry.starting = startPromise;
 
 		try {
@@ -729,6 +871,8 @@ export class AcpHostPool {
 		profile: AccountProfile,
 		cwd: string,
 		needsProcessPerSession: boolean,
+		poolGen: number,
+		entryGen: number,
 	): Promise<AcpClient> {
 		const built = this.#options.buildProfileEnv(profile);
 		const spawnArgs = buildSpawnArgs(built.args, needsProcessPerSession);
@@ -754,7 +898,10 @@ export class AcpHostPool {
 				return { outcome: { outcome: "cancelled" } };
 			},
 			onElicitationRequest: async req => {
-				const handlers = req.sessionId ? entry.sessionHandlers.get(req.sessionId) : undefined;
+				let handlers = req.sessionId ? entry.sessionHandlers.get(req.sessionId) : undefined;
+				if (!req.sessionId && entry.sessionHandlers.size === 1) {
+					handlers = entry.sessionHandlers.values().next().value;
+				}
 				if (handlers?.onElicitationRequest) {
 					return handlers.onElicitationRequest(req);
 				}
@@ -776,23 +923,57 @@ export class AcpHostPool {
 			? this.#options.clientFactory(clientOptions)
 			: new AcpClient(clientOptions);
 
+		entry.pendingClient = client;
+
 		try {
+			if (this.#isEntryInvalidated(entry, poolGen, entryGen)) {
+				throw new Error(
+					this.#shuttingDown || poolGen !== this.#shutdownGeneration
+						? "AcpHostPool shut down during host startup."
+						: `ACP host for profile "${entry.profileId}" was evicted during startup.`,
+				);
+			}
+
 			await client.start();
+
+			if (this.#isEntryInvalidated(entry, poolGen, entryGen)) {
+				throw new Error(
+					this.#shuttingDown || poolGen !== this.#shutdownGeneration
+						? "AcpHostPool shut down during host startup."
+						: `ACP host for profile "${entry.profileId}" was evicted during startup.`,
+				);
+			}
+
 			// Explicitly switch auth mode for API-key / Vertex profiles so agy does
 			// not fall back to cached OAuth credentials.
 			if (profile.kind === "gemini-api-key" || profile.kind === "agent-platform") {
 				await client.authenticate(profile.authMethod);
 			}
+
+			if (this.#isEntryInvalidated(entry, poolGen, entryGen)) {
+				throw new Error(
+					this.#shuttingDown || poolGen !== this.#shutdownGeneration
+						? "AcpHostPool shut down during host startup."
+						: `ACP host for profile "${entry.profileId}" was evicted during startup.`,
+				);
+			}
+
+			entry.pendingClient = undefined;
 			entry.client = client;
 			entry.processPerSession = needsProcessPerSession;
 			entry.startedAtMs = Date.now();
 			entry.lastUsedAtMs = entry.startedAtMs;
 			return client;
 		} catch (err) {
-			this.#logger?.warn("Failed to start pooled ACP host", {
-				profileId: profile.id,
-				error: err instanceof Error ? redactSecrets(err.message) : String(err),
-			});
+			if (entry.pendingClient === client) {
+				entry.pendingClient = undefined;
+			}
+			if (!this.#isEntryInvalidated(entry, poolGen, entryGen)) {
+				this.#logger?.warn("Failed to start pooled ACP host", {
+					profileId: profile.id,
+					error: err instanceof Error ? redactSecrets(err.message) : String(err),
+				});
+			}
 			await client.close(1_000).catch(() => {});
 			throw err;
 		}
@@ -800,16 +981,16 @@ export class AcpHostPool {
 
 	#scheduleIdleEviction(entry: ProfileHostEntry): void {
 		this.#clearIdleTimer(entry);
-		if (this.#idleEvictMs <= 0 || !entry.client?.alive) return;
+		if (entry.evicted || this.#idleEvictMs <= 0 || !entry.client?.alive) return;
 
 		entry.idleTimer = setTimeout(() => {
 			entry.idleTimer = undefined;
-			if (entry.inFlight > 0 || entry.waitQueue.length > 0) return;
+			if (entry.evicted || entry.inFlight > 0 || entry.waitQueue.length > 0 || entry.starting) return;
 			const client = entry.client;
 			entry.client = undefined;
 			if (client) {
 				this.#logger?.debug("Evicting idle ACP host", { profileId: entry.profileId });
-				void client.close(1_500);
+				void client.close(1_200);
 			}
 		}, this.#idleEvictMs);
 		entry.idleTimer.unref?.();

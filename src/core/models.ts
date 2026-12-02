@@ -189,7 +189,6 @@ const EFFORT_INDEX: ReadonlyMap<Effort, number> = new Map(EFFORT_ORDER.map((leve
 
 const EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
 const DISPLAY_EFFORT_TAG_RE = /\s*\((?:minimal|low|medium|high|xhigh|max)\)\s*$/i;
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 const VALID_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
@@ -249,8 +248,36 @@ function defaultLimitsForModel(baseId: string): { contextWindow: number; maxToke
 	return { contextWindow: 1_048_576, maxTokens: 65_536 };
 }
 
+function stripAnsiEscapes(input: string): string {
+	let out = "";
+	let i = 0;
+	while (i < input.length) {
+		if (input.charCodeAt(i) === 0x1b && input.charCodeAt(i + 1) === 0x5b) {
+			let j = i + 2;
+			while (j < input.length) {
+				const code = input.charCodeAt(j);
+				if ((code >= 0x30 && code <= 0x39) || code === 0x3b || code === 0x3f) {
+					j += 1;
+					continue;
+				}
+				break;
+			}
+			if (j < input.length) {
+				const finalCode = input.charCodeAt(j);
+				if ((finalCode >= 0x41 && finalCode <= 0x5a) || (finalCode >= 0x61 && finalCode <= 0x7a)) {
+					i = j + 1;
+					continue;
+				}
+			}
+		}
+		out += input[i] ?? "";
+		i += 1;
+	}
+	return out;
+}
+
 function parseModelLine(rawLine: string): { slug: string; displayName: string } | undefined {
-	const cleaned = rawLine.replace(ANSI_ESCAPE_RE, "").trim();
+	const cleaned = stripAnsiEscapes(rawLine).trim();
 	if (!cleaned) return undefined;
 
 	// Primary format (non-TTY piped stdout): `<slug>\t<Display Name>`
@@ -537,6 +564,7 @@ export class AgyModelCatalog {
 	#slugMap: Map<string, Map<Effort | "default", string>>;
 	#reverseSlugMap = new Map<string, { baseId: string; effort?: Effort }>();
 	#lastDiscoveredAtMs?: number;
+	#inFlight?: Promise<void>;
 
 	constructor(options: AgyModelCatalogOptions = {}) {
 		this.#binaryPath = options.binaryPath ?? "agy";
@@ -561,10 +589,28 @@ export class AgyModelCatalog {
 			return this.getModels();
 		}
 
+		if (this.#inFlight) {
+			await this.#inFlight;
+			return this.getModels();
+		}
+
+		const run = this.#executeDiscover(options);
+		this.#inFlight = run;
+		try {
+			await run;
+		} finally {
+			if (this.#inFlight === run) {
+				this.#inFlight = undefined;
+			}
+		}
+
+		return this.getModels();
+	}
+
+	async #executeDiscover(options: DiscoverModelsOptions): Promise<void> {
 		const binaryPath = options.binaryPath ?? this.#binaryPath;
 		const env: Record<string, string | undefined> = {
-			...process.env,
-			...options.env,
+			...(options.env ?? process.env),
 			[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
 		};
 
@@ -595,8 +641,6 @@ export class AgyModelCatalog {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-
-		return this.getModels();
 	}
 
 	getModels(): ProviderModelConfig[] {

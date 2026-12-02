@@ -310,6 +310,129 @@ describe("AgyUsageService", () => {
 		);
 		expect(fallback).toEqual(first);
 	});
+
+	test("createOmpUsageProvider reads OMP 19.4.1 params.credential.accountId with fallback to params.accountId", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = new ProfileStore({ rootDir, platform: "linux", clock: fakeClock.clock });
+		store.load();
+		const workProfile = store.upsertProfile({
+			id: "work",
+			label: "Work",
+			kind: "agy-acp",
+			authMethod: "oauth-business",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 1,
+			enabled: true,
+		});
+
+		const runner: AgyCommandRunner = {
+			async exec(): Promise<SubprocessResult> {
+				return { exitCode: 0, stdout: makeAgyUsageStdout({ gemini5h: 0.55 }), stderr: "" };
+			},
+		};
+
+		const service = new AgyUsageService({
+			binaryPath: "/usr/bin/agy",
+			profileStore: store,
+			runner,
+			clock: fakeClock.clock,
+		});
+
+		const resolvedIds: Array<string | undefined> = [];
+		const provider = service.createOmpUsageProvider("antigravity-native", accountId => {
+			resolvedIds.push(accountId);
+			return accountId === "work" ? workProfile : store.getProfile("default");
+		});
+
+		// OMP 19.4.1 shape: params.credential.accountId
+		const ompParams = {
+			provider: "antigravity-native",
+			credential: { accountId: "work" },
+		} as unknown as { provider: string; accountId?: string; signal?: AbortSignal };
+
+		const report = await provider.fetchUsage(ompParams);
+		expect(report).not.toBeNull();
+		expect(resolvedIds).toEqual(["work"]);
+		expect(report?.metadata?.profileId).toBe("work");
+		expect(report?.limits[0]?.scope.accountId).toBe("work");
+	});
+
+	test("#runProbe aborts subprocess immediately only when ALL coalesced waiters abort", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = new ProfileStore({ rootDir, platform: "linux", clock: fakeClock.clock });
+		const def = store.load().profiles[0]!;
+
+		let probeSignal: AbortSignal | undefined;
+		let probeDeferred = Promise.withResolvers<SubprocessResult>();
+
+		const runner: AgyCommandRunner = {
+			exec(_bin, _args, options): Promise<SubprocessResult> {
+				probeSignal = options.signal;
+				return probeDeferred.promise;
+			},
+		};
+
+		const service = new AgyUsageService({
+			binaryPath: "/usr/bin/agy",
+			profileStore: store,
+			runner,
+			clock: fakeClock.clock,
+		});
+
+		// 1. Two coalesced callers: aborting caller 1 keeps probe alive for caller 2.
+		const ctrl1 = new AbortController();
+		const ctrl2 = new AbortController();
+		const p1 = service.fetchProfileQuota(def, { signal: ctrl1.signal });
+		const p2 = service.fetchProfileQuota(def, { signal: ctrl2.signal });
+
+		expect(probeSignal).toBeDefined();
+		expect(probeSignal?.aborted).toBe(false);
+
+		ctrl1.abort();
+		expect(await p1).toBeNull();
+		expect(probeSignal?.aborted).toBe(false);
+
+		// Aborting the final remaining waiter (caller 2) aborts the subprocess signal immediately!
+		ctrl2.abort();
+		expect(await p2).toBeNull();
+		expect(probeSignal?.aborted).toBe(true);
+
+		probeDeferred.resolve({ exitCode: 130, stdout: "", stderr: "aborted" });
+		await Bun.sleep(10);
+
+		// 2. Real Bun subprocess test: aborting kills a slow agy usage process immediately (<500ms).
+		fakeClock.advance(120_000);
+		const slowBin = path.join(rootDir, "slow-agy-usage");
+		fs.writeFileSync(
+			slowBin,
+			`#!/usr/bin/env bun
+await Bun.sleep(10_000);
+process.stdout.write(${JSON.stringify(makeAgyUsageStdout())});
+`,
+			{ encoding: "utf8", mode: 0o755 },
+		);
+		fs.chmodSync(slowBin, 0o755);
+
+		const realService = new AgyUsageService({
+			binaryPath: slowBin,
+			profileStore: store,
+			clock: fakeClock.clock,
+			timeoutMs: 15_000,
+		});
+
+		const abortCtrl = new AbortController();
+		const startedAt = Date.now();
+		const realPromise = realService.fetchProfileQuota(def, { signal: abortCtrl.signal });
+		setTimeout(() => abortCtrl.abort(), 50);
+		const res = await realPromise;
+		const elapsed = Date.now() - startedAt;
+
+		expect(res).toBeNull();
+		expect(elapsed).toBeLessThan(1_000);
+	});
 });
 
 describe("antigravityRankingStrategy", () => {

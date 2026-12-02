@@ -372,4 +372,170 @@ describe("ProfileStore", () => {
 		expect(fs.existsSync(deadLock)).toBe(false);
 		expect(fs.existsSync(liveLock)).toBe(true);
 	});
+
+	test("rejects dangling symlinks and rootDir/profilesDir symlinks across ensureIsolatedDirs, prune, remove, and buildAgyRuntimeEnv", () => {
+		const outer = makeTempDir("omp-agy-symlink-");
+		const missingTarget = path.join(outer, "nonexistent-target");
+
+		// 1. Dangling rootDir symlink rejected by ensureIsolatedDirs
+		const symlinkRoot = path.join(outer, "symlink-root");
+		fs.symlinkSync(missingTarget, symlinkRoot);
+		const badRootStore = new ProfileStore({ rootDir: symlinkRoot, platform: "linux" });
+		expect(() => badRootStore.ensureIsolatedDirs("work")).toThrow(/symlink/i);
+
+		// 2. Dangling profilesDir symlink rejected by ensureIsolatedDirs & buildAgyRuntimeEnv
+		const root2 = makeTempDir();
+		fs.symlinkSync(missingTarget, path.join(root2, "profiles"));
+		const badProfilesStore = new ProfileStore({ rootDir: root2, platform: "linux" });
+		expect(() => badProfilesStore.ensureIsolatedDirs("work")).toThrow(/symlink/i);
+		expect(() => badProfilesStore.buildAgyRuntimeEnv(makeIsolatedProfile({ id: "work" }))).toThrow(/symlink/i);
+
+		// 3. Dangling profileRoot symlink rejected by pruneIsolatedArtifacts, removeProfile, and buildAgyRuntimeEnv
+		const root3 = makeTempDir();
+		const store3 = new ProfileStore({ rootDir: root3, platform: "linux" });
+		store3.load();
+		const danglingProfile = store3.upsertProfile(makeIsolatedProfile({ id: "dangling-work" }));
+		fs.mkdirSync(store3.profilesDir, { recursive: true, mode: 0o700 });
+		fs.symlinkSync(missingTarget, path.join(store3.profilesDir, "dangling-work"));
+
+		expect(() => store3.pruneIsolatedArtifacts("dangling-work")).toThrow(/symlink/i);
+		expect(() => store3.buildAgyRuntimeEnv(danglingProfile)).toThrow(/symlink/i);
+		expect(() => store3.removeProfile("dangling-work", { deleteIsolatedDir: true })).toThrow(/symlink/i);
+
+		// 4. Dangling log dir symlink inside valid isolated profile rejected by pruneIsolatedArtifacts
+		const root4 = makeTempDir();
+		const store4 = new ProfileStore({ rootDir: root4, platform: "linux" });
+		const dirs4 = store4.ensureIsolatedDirs("work-log");
+		fs.symlinkSync(missingTarget, path.join(dirs4.appDataDir, "log"));
+		expect(() => store4.pruneIsolatedArtifacts("work-log")).toThrow(/symlink/i);
+	});
+
+	test("buildAgyRuntimeEnv enforces macOS Keychain safety guard even when profiles.json is edited directly", () => {
+		const rootDir = makeTempDir();
+		const darwinStore = new ProfileStore({ rootDir, platform: "darwin", env: { HOME: "/Users/dev" } });
+		const isoOauth = makeIsolatedProfile({ id: "edited-mac-oauth" });
+
+		// Isolated OAuth profile on darwin MUST throw in buildAgyRuntimeEnv
+		expect(() => darwinStore.buildAgyRuntimeEnv(isoOauth)).toThrow(/macOS|Keychain/i);
+
+		// Metered isolated gemini-api-key and default OAuth profiles remain allowed on darwin
+		const isoPayg = makeIsolatedProfile({
+			id: "mac-payg",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			apiKeyEnvVar: "GEMINI_API_KEY",
+		});
+		expect(() => darwinStore.buildAgyRuntimeEnv(isoPayg)).not.toThrow();
+
+		const defProfile = darwinStore.load().profiles[0]!;
+		expect(() => darwinStore.buildAgyRuntimeEnv(defProfile)).not.toThrow();
+	});
+
+	test("buildAgyRuntimeEnv scrubs GOOGLE_API_KEY and GOOGLE_APPLICATION_CREDENTIALS for gemini-api-key even with storage: default", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({
+			rootDir,
+			platform: "linux",
+			env: {
+				HOME: "/home/real-user",
+				GEMINI_API_KEY: "ambient-gemini",
+				GOOGLE_API_KEY: "ambient-google",
+				GOOGLE_APPLICATION_CREDENTIALS: "/etc/secret/adc.json",
+				CUSTOM_API_KEY: "chosen-api-key",
+			},
+		});
+
+		const defaultStorageApiKey: AccountProfile = {
+			id: "payg-default-storage",
+			label: "PAYG Default Storage",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			storage: "default",
+			apiKeyEnvVar: "CUSTOM_API_KEY",
+			priority: 2,
+			enabled: true,
+		};
+
+		const built = store.buildAgyRuntimeEnv(defaultStorageApiKey);
+		expect(built.env.GEMINI_API_KEY).toBe("chosen-api-key");
+		expect(built.env.GOOGLE_API_KEY).toBeUndefined();
+		expect(built.env.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+	});
+
+	test("load() recovers cleanly with warning and default config when profiles.json contains corrupt JSON or invalid schema", () => {
+		const rootDir = makeTempDir();
+		const warnings: string[] = [];
+		const store = new ProfileStore({
+			rootDir,
+			platform: "linux",
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: msg => warnings.push(msg),
+				error: () => {},
+			},
+		});
+
+		fs.writeFileSync(store.configPath, "{corrupt json!!!", "utf8");
+		const recovered1 = store.load();
+		expect(recovered1.version).toBe(1);
+		expect(recovered1.defaultProfileId).toBe("default");
+		expect(recovered1.profiles).toHaveLength(1);
+		expect(recovered1.profiles[0]?.id).toBe("default");
+		expect(warnings.length).toBeGreaterThanOrEqual(1);
+
+		// Invalid top-level schema (array) also recovers cleanly
+		fs.writeFileSync(store.configPath, "[]", "utf8");
+		const recovered2 = store.load();
+		expect(recovered2.defaultProfileId).toBe("default");
+		expect(warnings.length).toBeGreaterThanOrEqual(2);
+	});
+
+	test("runOfficialLogin streams stdout/stderr chunks live via onOutput (redacted) when using default Bun spawn", async () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: rootDir, PATH: process.env.PATH } });
+		store.load();
+		store.upsertProfile(makeIsolatedProfile({ id: "live-login" }));
+
+		const flagPath = path.join(rootDir, "saw-auth-url.flag");
+		const fakeLoginBin = path.join(rootDir, "fake-agy-login");
+		const script = `#!/usr/bin/env bun
+import * as fs from "node:fs";
+process.stdout.write("Visit https://accounts.google.com/device?code=LIVE-1234\\n");
+process.stderr.write("debug Bearer eyJhbGciOiJIUzI1NiJ9.supersecrettokenvalue\\n");
+const deadline = Date.now() + 4000;
+while (!fs.existsSync(${JSON.stringify(flagPath)}) && Date.now() < deadline) {
+	await Bun.sleep(15);
+}
+if (!fs.existsSync(${JSON.stringify(flagPath)})) {
+	process.stderr.write("timed out waiting for live onOutput callback\\n");
+	process.exit(2);
+}
+process.stdout.write("Login complete\\n");
+`;
+		fs.writeFileSync(fakeLoginBin, script, { encoding: "utf8", mode: 0o755 });
+		fs.chmodSync(fakeLoginBin, 0o755);
+
+		const streamedChunks: string[] = [];
+		const result = await store.runOfficialLogin("live-login", {
+			binaryPath: fakeLoginBin,
+			timeoutMs: 5_000,
+			onOutput: chunk => {
+				streamedChunks.push(chunk);
+				if (chunk.includes("https://accounts.google.com/device?code=LIVE-1234")) {
+					fs.writeFileSync(flagPath, "seen", "utf8");
+				}
+			},
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(flagPath)).toBe(true);
+		const combinedStreamed = streamedChunks.join("");
+		expect(combinedStreamed).toContain("https://accounts.google.com/device?code=LIVE-1234");
+		expect(combinedStreamed).toContain("Bearer <redacted>");
+		expect(combinedStreamed).not.toContain("supersecrettokenvalue");
+	});
 });

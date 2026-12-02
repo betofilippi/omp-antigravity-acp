@@ -46,6 +46,11 @@ async function startServer(
 	return { server, calls };
 }
 
+function firstContentText(body: JsonRpcResponseBody): string {
+	const content = body.result?.content as Array<{ text?: string }> | undefined;
+	return content?.[0]?.text ?? "{}";
+}
+
 async function postRpc(
 	server: McpBridgeServer,
 	body: Record<string, unknown>,
@@ -336,8 +341,7 @@ describe("McpBridgeServer parked calls, early-ack, and bridge_poll_result escala
 			params: { name: "edge_tool", arguments: {} },
 		});
 		const callBody = (await callRes.json()) as JsonRpcResponseBody;
-		const ackText = (callBody.result?.content as Array<{ text: string }>)[0]?.text ?? "{}";
-		const { call_id } = JSON.parse(ackText) as { call_id: string };
+		const { call_id } = JSON.parse(firstContentText(callBody)) as { call_id: string };
 
 		// Resolve BEFORE bridge_poll_result is called.
 		expect(server.resolveToolResult(call_id, { text: "already finished" })).toBe(true);
@@ -403,9 +407,7 @@ describe("McpBridgeServer parked calls, early-ack, and bridge_poll_result escala
 			params: { name: "very_slow_job", arguments: {} },
 		});
 		const slowBody = (await slowRes.json()) as JsonRpcResponseBody;
-		const { call_id } = JSON.parse(
-			((slowBody.result?.content as Array<{ text: string }>)[0]?.text ?? "{}"),
-		) as { call_id: string };
+		const { call_id } = JSON.parse(firstContentText(slowBody)) as { call_id: string };
 
 		const poll1 = (await (
 			await postRpc(server, {
@@ -415,9 +417,10 @@ describe("McpBridgeServer parked calls, early-ack, and bridge_poll_result escala
 				params: { name: POLL_TOOL_NAME, arguments: { call_id } },
 			})
 		).json()) as JsonRpcResponseBody;
-		const poll1Payload = JSON.parse(
-			((poll1.result?.content as Array<{ text: string }>)[0]?.text ?? "{}"),
-		) as { status: string; poll_cycle: number };
+		const poll1Payload = JSON.parse(firstContentText(poll1)) as {
+			status: string;
+			poll_cycle: number;
+		};
 		expect(poll1Payload.status).toBe("running");
 		expect(poll1Payload.poll_cycle).toBe(1);
 
@@ -429,13 +432,172 @@ describe("McpBridgeServer parked calls, early-ack, and bridge_poll_result escala
 				params: { name: POLL_TOOL_NAME, arguments: { call_id } },
 			})
 		).json()) as JsonRpcResponseBody;
-		const poll2Payload = JSON.parse(
-			((poll2.result?.content as Array<{ text: string }>)[0]?.text ?? "{}"),
-		) as { status: string; poll_cycle: number };
+		const poll2Payload = JSON.parse(firstContentText(poll2)) as {
+			status: string;
+			poll_cycle: number;
+		};
 		expect(poll2Payload.status).toBe("handoff_turn_end");
 		expect(poll2Payload.poll_cycle).toBe(2);
 
 		server.cancelAllPending("Turn cancelled");
 		expect(server.pendingCount).toBe(0);
+	});
+
+	test("defers earlyAckMs countdown while a queued call waits for startEarlyAckTimer()", async () => {
+		let capturedCall: ParkedToolCall | undefined;
+		const { server } = await startServer({
+			earlyAckMs: 45,
+			pollLongWaitMs: 120,
+			onToolCall: call => {
+				capturedCall = call;
+				call.deferEarlyAck?.();
+			},
+		});
+		server.setTools([{ name: "queued_tool", description: "Queued additive tool" }]);
+
+		let settledInline = false;
+		const reqPromise = postRpc(server, {
+			jsonrpc: "2.0",
+			id: 50,
+			method: "tools/call",
+			params: { name: "queued_tool", arguments: { step: 2 } },
+		}).then(async res => {
+			settledInline = true;
+			return (await res.json()) as JsonRpcResponseBody;
+		});
+
+		// Wait LONGER than earlyAckMs (80ms > 45ms) while queued: must NOT early-ack yet!
+		await Bun.sleep(80);
+		expect(capturedCall).toBeDefined();
+		expect(settledInline).toBe(false);
+
+		// Dispatch the call and resolve within earlyAckMs (15ms < 45ms): must return inline result!
+		capturedCall?.startEarlyAckTimer?.();
+		await Bun.sleep(15);
+		capturedCall?.resolve({ text: "finished after dispatch" });
+
+		const body = await reqPromise;
+		expect(body.result).toEqual({
+			content: [{ type: "text", text: "finished after dispatch" }],
+			isError: false,
+		});
+		expect(server.pendingCount).toBe(0);
+	});
+
+	test("prunes stale completed calls on both #handlePollCall and #handleAdditiveToolCall", async () => {
+		let nowMs = 100_000;
+		const { server } = await startServer({
+			earlyAckMs: 25,
+			pollLongWaitMs: 60,
+			completedPollTtlMs: 1_000,
+			clock: { now: () => nowMs },
+		});
+		server.setTools([{ name: "slow_tool", description: "Slow tool" }]);
+
+		// Call 1: early-ack, then resolve so it sits buffered for polling.
+		const res1 = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 60,
+			method: "tools/call",
+			params: { name: "slow_tool", arguments: { idx: 1 } },
+		});
+		const { call_id: callId1 } = JSON.parse(
+			firstContentText((await res1.json()) as JsonRpcResponseBody),
+		) as { call_id: string };
+		expect(server.resolveToolResult(callId1, { text: "stale-1" })).toBe(true);
+
+		// Advance clock past TTL and poll -> #handlePollCall prunes stale entry and returns expired error.
+		nowMs += 2_000;
+		const pollExpired = (await (
+			await postRpc(server, {
+				jsonrpc: "2.0",
+				id: 61,
+				method: "tools/call",
+				params: { name: POLL_TOOL_NAME, arguments: { call_id: callId1 } },
+			})
+		).json()) as JsonRpcResponseBody;
+		expect(pollExpired.result?.isError).toBe(true);
+		expect(firstContentText(pollExpired)).toContain("Unknown or expired");
+
+		// Call 2: early-ack, resolve, advance past TTL, invoke a new additive tool call ->
+		// #handleAdditiveToolCall prunes stale entry even before any poll occurs.
+		const res2 = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 62,
+			method: "tools/call",
+			params: { name: "slow_tool", arguments: { idx: 2 } },
+		});
+		const { call_id: callId2 } = JSON.parse(
+			firstContentText((await res2.json()) as JsonRpcResponseBody),
+		) as { call_id: string };
+		expect(server.resolveToolResult(callId2, { text: "stale-2" })).toBe(true);
+
+		nowMs += 2_000;
+		const triggerRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 63,
+			method: "tools/call",
+			params: { name: "unknown_tool_prune_trigger", arguments: {} },
+		});
+		expect(triggerRes.status).toBe(200);
+
+		// Rewind clock slightly to prove callId2 was ALREADY pruned by #handleAdditiveToolCall!
+		nowMs -= 1_900;
+		const pollAfterPrune = (await (
+			await postRpc(server, {
+				jsonrpc: "2.0",
+				id: 64,
+				method: "tools/call",
+				params: { name: POLL_TOOL_NAME, arguments: { call_id: callId2 } },
+			})
+		).json()) as JsonRpcResponseBody;
+		expect(pollAfterPrune.result?.isError).toBe(true);
+		expect(firstContentText(pollAfterPrune)).toContain("Unknown or expired");
+	});
+
+	test("rejects oversized POST bodies with HTTP 413 before JSON.parse", async () => {
+		const { server, calls } = await startServer({ maxBodyBytes: 512 });
+		server.setTools([{ name: "custom_search", description: "Search" }]);
+
+		// 1. Standard oversized POST body (with Content-Length)
+		const bigBody = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 70,
+			method: "tools/call",
+			params: { name: "custom_search", arguments: { blob: "X".repeat(1_024) } },
+		});
+		const res = await fetch(server.url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${server.token}`,
+			},
+			body: bigBody,
+		});
+		expect(res.status).toBe(413);
+		const body = (await res.json()) as JsonRpcResponseBody;
+		expect(body.error?.code).toBe(-32098);
+		expect(calls.length).toBe(0);
+
+		// 2. Chunked streaming body exceeding cap without Content-Length header
+		const streamBody = new ReadableStream<Uint8Array>({
+			start(controller) {
+				const enc = new TextEncoder();
+				controller.enqueue(enc.encode('{"jsonrpc":"2.0","id":71,"method":"ping","params":"'));
+				controller.enqueue(enc.encode("Y".repeat(600)));
+				controller.enqueue(enc.encode('"}'));
+				controller.close();
+			},
+		});
+		const streamedRes = await fetch(server.url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${server.token}`,
+			},
+			body: streamBody,
+		});
+		expect(streamedRes.status).toBe(413);
+		expect(calls.length).toBe(0);
 	});
 });

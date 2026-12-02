@@ -790,4 +790,116 @@ describe("AccountRouter", () => {
 		expect(workCd?.untilMs).toBe(longUntil);
 		expect(workCd?.halfOpenProbeInFlight).toBe(false);
 	});
+
+	test("halfOpenProbeInFlight auto-expires after configurable halfOpenProbeTtlMs to prevent permanent deadlock", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const warnings: string[] = [];
+
+		const router = new AccountRouter({
+			profileStore: store,
+			clock: fakeClock.clock,
+			random: () => 0.5,
+			halfOpenProbeTtlMs: 60_000,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: msg => warnings.push(msg),
+				error: () => {},
+			},
+		});
+
+		// Enter 30s cooldown then advance to half_open.
+		router.recordError(
+			"default",
+			{
+				kind: "rate_limit",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "429",
+				retryable: true,
+				rotatable: true,
+			},
+			"gemini",
+		);
+		fakeClock.advance(30_000);
+
+		// Admit probe #1 and intentionally never call recordSuccess / recordError (simulates stuck/abandoned turn).
+		const probe1 = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe1.ok).toBe(true);
+
+		const cdInFlight = router.getCooldowns("default").find(c => c.scope === "counter:gemini");
+		expect(cdInFlight?.halfOpenProbeInFlight).toBe(true);
+		expect(cdInFlight?.halfOpenProbeStartedAtMs).toBe(fakeClock.clock.now());
+
+		// Before TTL expires (+30s < 60s), probe #2 is still blocked.
+		fakeClock.advance(30_000);
+		const probe2Blocked = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe2Blocked.ok).toBe(false);
+
+		// After TTL expires (+30s -> 60s elapsed), stale probe lock clears and probe #3 is admitted!
+		fakeClock.advance(30_000);
+		const probe3Recovered = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(probe3Recovered.ok).toBe(true);
+		expect(warnings.some(w => w.includes("Half-open probe TTL expired"))).toBe(true);
+	});
+
+	test("loadState validates persisted cooldown entry.state against allowed CooldownState union and ignores invalid entries", () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const warnings: string[] = [];
+
+		const router = new AccountRouter({
+			profileStore: store,
+			clock: fakeClock.clock,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: msg => warnings.push(msg),
+				error: () => {},
+			},
+		});
+
+		const futureUntil = fakeClock.clock.now() + 300_000;
+		const persistedPayload = {
+			version: 1,
+			cooldowns: [
+				{
+					profileId: "work",
+					scope: "counter:gemini",
+					state: "cooldown_timed",
+					untilMs: futureUntil,
+					consecutiveErrors: 2,
+					updatedAtMs: fakeClock.clock.now(),
+				},
+				{
+					profileId: "personal",
+					scope: "counter:gemini",
+					state: "corrupted_unknown_state",
+					untilMs: futureUntil,
+					consecutiveErrors: 1,
+					updatedAtMs: fakeClock.clock.now(),
+				},
+				{
+					profileId: "default",
+					scope: "auth",
+					state: 42,
+					consecutiveErrors: 1,
+					updatedAtMs: fakeClock.clock.now(),
+				},
+			],
+			sessionPins: [],
+		};
+
+		fs.writeFileSync(router.statePath, JSON.stringify(persistedPayload), { encoding: "utf8", mode: 0o600 });
+		router.loadState();
+
+		const loaded = router.getCooldowns();
+		expect(loaded).toHaveLength(1);
+		expect(loaded[0]?.profileId).toBe("work");
+		expect(loaded[0]?.state).toBe("cooldown_timed");
+		expect(warnings.filter(w => w.includes("invalid state"))).toHaveLength(2);
+	});
 });

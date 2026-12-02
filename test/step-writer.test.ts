@@ -257,7 +257,7 @@ describe("StepWriter", () => {
 		});
 	});
 
-	test("fail() attaches errorStatus, errorId, errorMessage, and honors aborted stopReason", async () => {
+	test("fail() attaches errorStatus and redacted errorMessage, omits string errorId, and honors aborted stopReason", async () => {
 		const stream = createLocalAssistantMessageEventStream();
 		const writer = new StepWriter({ stream, model: TEST_MODEL });
 		writer.text("partial");
@@ -275,7 +275,8 @@ describe("StepWriter", () => {
 
 		expect(failedMsg.stopReason).toBe("error");
 		expect(failedMsg.errorStatus).toBe(403);
-		expect(failedMsg.errorId).toBe("TOS_VIOLATION");
+		expect(failedMsg.errorId).toBeUndefined();
+		expect("errorId" in failedMsg).toBe(false);
 		expect(failedMsg.errorMessage).toBe("Access suspended; Bearer <redacted>");
 		expect(events.map(e => e.type)).toEqual(["start", "text_start", "text_delta", "text_end", "error"]);
 
@@ -293,6 +294,8 @@ describe("StepWriter", () => {
 			true,
 		);
 		expect(abortedMsg.stopReason).toBe("aborted");
+		expect(abortedMsg.errorId).toBeUndefined();
+		expect("errorId" in abortedMsg).toBe(false);
 		const abortEvents = await collectEvents(abortStream);
 		const lastEv = abortEvents[abortEvents.length - 1];
 		expect(lastEv?.type).toBe("error");

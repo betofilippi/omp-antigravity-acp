@@ -244,6 +244,13 @@ export interface FetchProfileQuotaOptions {
 	signal?: AbortSignal;
 }
 
+interface InFlightUsageProbe {
+	promise: Promise<QuotaSnapshot | null>;
+	controller: AbortController;
+	activeWaiters: number;
+	settled: boolean;
+}
+
 export class AgyUsageService {
 	readonly #binaryPath: string;
 	readonly #profileStore: ProfileStore;
@@ -257,7 +264,7 @@ export class AgyUsageService {
 
 	readonly #cache = new Map<string, QuotaSnapshot>();
 	readonly #lastAttemptMs = new Map<string, number>();
-	readonly #inFlight = new Map<string, Promise<QuotaSnapshot | null>>();
+	readonly #inFlight = new Map<string, InFlightUsageProbe>();
 
 	constructor(options: AgyUsageServiceOptions) {
 		this.#binaryPath = options.binaryPath;
@@ -299,8 +306,8 @@ export class AgyUsageService {
 
 		// 2. Coalesce concurrent requests for the same profile.
 		const existingFlight = this.#inFlight.get(profile.id);
-		if (existingFlight) {
-			return await awaitWithOptionalAbort(existingFlight, options?.signal);
+		if (existingFlight && !existingFlight.controller.signal.aborted) {
+			return await this.#awaitFlightWithOptionalAbort(existingFlight, options?.signal);
 		}
 
 		// 3. Enforce respectful minimum spacing per profile (60s default).
@@ -313,15 +320,28 @@ export class AgyUsageService {
 			return null;
 		}
 
+		const controller = new AbortController();
 		const deferred = Promise.withResolvers<QuotaSnapshot | null>();
-		this.#inFlight.set(profile.id, deferred.promise);
+		const flight: InFlightUsageProbe = {
+			promise: deferred.promise,
+			controller,
+			activeWaiters: 0,
+			settled: false,
+		};
+		this.#inFlight.set(profile.id, flight);
 		this.#lastAttemptMs.set(profile.id, nowMs);
 
-		void this.#runProbe(profile)
+		// Register the initiating waiter before starting the probe so immediate
+		// aborts and synchronous test runners observe an accurate waiter count.
+		const waiterPromise = this.#awaitFlightWithOptionalAbort(flight, options?.signal);
+
+		void this.#runProbe(profile, controller.signal)
 			.then(snapshot => {
+				flight.settled = true;
 				deferred.resolve(snapshot);
 			})
 			.catch(err => {
+				flight.settled = true;
 				const msg = err instanceof Error ? err.message : String(err);
 				this.#logger?.warn("agy usage probe threw unexpectedly", {
 					profileId: profile.id,
@@ -330,10 +350,13 @@ export class AgyUsageService {
 				deferred.resolve(null);
 			})
 			.finally(() => {
-				this.#inFlight.delete(profile.id);
+				flight.settled = true;
+				if (this.#inFlight.get(profile.id) === flight) {
+					this.#inFlight.delete(profile.id);
+				}
 			});
 
-		return await awaitWithOptionalAbort(deferred.promise, options?.signal);
+		return await waiterPromise;
 	}
 
 	/**
@@ -352,26 +375,90 @@ export class AgyUsageService {
 			failureBackoffMs: this.#minSpacingMs,
 			usesRequestKey: false,
 			fetchUsage: async (params, ctx) => {
-				const profile = resolveProfile(params.accountId);
+				const rawParams = params as {
+					provider: string;
+					credential?: { accountId?: string };
+					accountId?: string;
+					signal?: AbortSignal;
+				};
+				const accountId = rawParams.credential?.accountId ?? rawParams.accountId;
+				const profile = resolveProfile(accountId);
 				if (!profile) return null;
 
 				const snapshot = await this.fetchProfileQuota(profile, {
-					signal: params.signal,
+					signal: rawParams.signal,
 				});
 				if (!snapshot) {
 					return ctx?.previousReport ?? null;
 				}
-				return quotaSnapshotToOmpReport(params.provider || providerId, snapshot, profile.id);
+				return quotaSnapshotToOmpReport(rawParams.provider || providerId, snapshot, profile.id);
 			},
 		};
 	}
 
-	async #runProbe(profile: AccountProfile): Promise<QuotaSnapshot | null> {
+	async #awaitFlightWithOptionalAbort(
+		flight: InFlightUsageProbe,
+		signal?: AbortSignal,
+	): Promise<QuotaSnapshot | null> {
+		if (signal?.aborted) {
+			return null;
+		}
+
+		flight.activeWaiters += 1;
+		let detached = false;
+		const detachWaiter = (triggerAbortIfEmpty: boolean): void => {
+			if (detached) return;
+			detached = true;
+			flight.activeWaiters = Math.max(0, flight.activeWaiters - 1);
+			if (
+				triggerAbortIfEmpty &&
+				!flight.settled &&
+				flight.activeWaiters === 0 &&
+				!flight.controller.signal.aborted
+			) {
+				flight.controller.abort();
+			}
+		};
+
+		if (!signal) {
+			try {
+				const snap = await flight.promise;
+				return snap ? structuredClone(snap) : null;
+			} finally {
+				detachWaiter(false);
+			}
+		}
+
+		const abortDeferred = Promise.withResolvers<null>();
+		const onAbort = (): void => {
+			detachWaiter(true);
+			abortDeferred.resolve(null);
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+
+		try {
+			const snap = await Promise.race([flight.promise, abortDeferred.promise]);
+			return snap ? structuredClone(snap) : null;
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+			detachWaiter(false);
+		}
+	}
+
+	async #runProbe(profile: AccountProfile, signal: AbortSignal): Promise<QuotaSnapshot | null> {
+		if (signal.aborted) {
+			return null;
+		}
 		const probeEnv = this.#profileStore.buildUsageProbeEnv(profile);
 		const result = await this.#runner.exec(this.#binaryPath, ["usage", "--json"], {
 			env: probeEnv.env,
 			timeoutMs: this.#timeoutMs,
+			signal,
 		});
+
+		if (signal.aborted) {
+			return null;
+		}
 
 		if (result.exitCode !== 0) {
 			this.#logger?.warn("agy usage --json returned non-zero exit code", {
@@ -594,30 +681,4 @@ function resolveBucketFamily(id: QuotaBucketId, groupName: string): ModelFamily 
 function resolveBucketWindow(id: QuotaBucketId, rawWindow?: string): "5h" | "weekly" {
 	if (rawWindow === "5h" || id.endsWith("-5h")) return "5h";
 	return "weekly";
-}
-
-async function awaitWithOptionalAbort(
-	promise: Promise<QuotaSnapshot | null>,
-	signal?: AbortSignal,
-): Promise<QuotaSnapshot | null> {
-	if (!signal) {
-		const snap = await promise;
-		return snap ? structuredClone(snap) : null;
-	}
-	if (signal.aborted) {
-		return null;
-	}
-
-	const abortDeferred = Promise.withResolvers<null>();
-	const onAbort = (): void => {
-		abortDeferred.resolve(null);
-	};
-	signal.addEventListener("abort", onAbort, { once: true });
-
-	try {
-		const snap = await Promise.race([promise, abortDeferred.promise]);
-		return snap ? structuredClone(snap) : null;
-	} finally {
-		signal.removeEventListener("abort", onAbort);
-	}
 }

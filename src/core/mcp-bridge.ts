@@ -8,7 +8,9 @@
 
 import * as crypto from "node:crypto";
 import {
+	AGY_MCP_HARD_TIMEOUT_MS,
 	BRIDGE_CLIENT_INFO,
+	MAX_OUTBOUND_FRAME_BYTES,
 	MCP_EARLY_ACK_DEFAULT_MS,
 	MCP_EARLY_ACK_DELEGATION_MS,
 	MCP_MAX_POLL_CYCLES,
@@ -19,7 +21,7 @@ import {
 	redactSecrets,
 	sanitizeMcpSchema,
 } from "./compliance.ts";
-import type { AcpMcpServerHttp, BridgeLogger, OmpToolSchema } from "./types.ts";
+import type { AcpMcpServerHttp, BridgeLogger, Clock, OmpToolSchema } from "./types.ts";
 
 export const POLL_TOOL_NAME = "bridge_poll_result";
 
@@ -50,6 +52,7 @@ const OPT_IN_HARNESS_TOOLS: ReadonlySet<string> = new Set([
 const DELEGATION_TOOL_RE = /^(?:task|subagent|delegate|swarm|run_workflow|invoke_subagent)$|subagent|delegate/i;
 
 const COMPLETED_POLL_TTL_MS = 10 * 60_000;
+const DEFAULT_CLOCK: Clock = { now: () => Date.now() };
 
 export interface McpToolResult {
 	text: string;
@@ -61,6 +64,13 @@ export interface ParkedToolCall {
 	toolName: string;
 	args: Record<string, unknown>;
 	resolve(result: McpToolResult): void;
+	/**
+	 * Optional hook for hosts that queue parallel tool calls before dispatching
+	 * them to OMP: call `deferEarlyAck()` synchronously inside `onToolCall` to
+	 * defer the `earlyAckMs` countdown until `startEarlyAckTimer()` is invoked.
+	 */
+	deferEarlyAck?(): void;
+	startEarlyAckTimer?(): void;
 }
 
 export interface McpBridgeOptions {
@@ -69,6 +79,9 @@ export interface McpBridgeOptions {
 	delegationEarlyAckMs?: number;
 	pollLongWaitMs?: number;
 	maxPollCycles?: number;
+	maxBodyBytes?: number;
+	completedPollTtlMs?: number;
+	clock?: Clock;
 	onToolCall: (call: ParkedToolCall) => void;
 	logger?: BridgeLogger;
 }
@@ -172,6 +185,7 @@ function waitWithTimeout<T>(
 	const timer = setTimeout(() => {
 		deferred.resolve({ timedOut: true });
 	}, Math.max(1, timeoutMs));
+	timer.unref?.();
 
 	promise.then(
 		value => {
@@ -193,6 +207,9 @@ export class McpBridgeServer {
 	readonly #delegationEarlyAckMs: number;
 	readonly #pollLongWaitMs: number;
 	readonly #maxPollCycles: number;
+	readonly #maxBodyBytes: number;
+	readonly #completedPollTtlMs: number;
+	readonly #clock: Clock;
 	readonly #onToolCall: (call: ParkedToolCall) => void;
 	readonly #logger?: BridgeLogger;
 	readonly #token: string;
@@ -210,6 +227,9 @@ export class McpBridgeServer {
 		this.#delegationEarlyAckMs = options.delegationEarlyAckMs ?? MCP_EARLY_ACK_DELEGATION_MS;
 		this.#pollLongWaitMs = options.pollLongWaitMs ?? MCP_POLL_LONG_WAIT_MS;
 		this.#maxPollCycles = Math.max(1, options.maxPollCycles ?? MCP_MAX_POLL_CYCLES);
+		this.#maxBodyBytes = Math.max(256, options.maxBodyBytes ?? MAX_OUTBOUND_FRAME_BYTES);
+		this.#completedPollTtlMs = Math.max(1, options.completedPollTtlMs ?? COMPLETED_POLL_TTL_MS);
+		this.#clock = options.clock ?? DEFAULT_CLOCK;
 		this.#onToolCall = options.onToolCall;
 		this.#logger = options.logger;
 		this.#token = generateBearerToken();
@@ -305,7 +325,7 @@ export class McpBridgeServer {
 			text: result.text,
 			isError: Boolean(result.isError),
 		};
-		record.completedAtMs = Date.now();
+		record.completedAtMs = this.#clock.now();
 		record.deferred.resolve(record.result);
 
 		if (!record.handedOffToPoll) {
@@ -321,7 +341,7 @@ export class McpBridgeServer {
 			if (!record.settled) {
 				record.settled = true;
 				record.result = { text: safeReason, isError: true };
-				record.completedAtMs = Date.now();
+				record.completedAtMs = this.#clock.now();
 				record.deferred.resolve(record.result);
 			}
 			this.#calls.delete(callId);
@@ -329,12 +349,70 @@ export class McpBridgeServer {
 	}
 
 	#pruneStaleCompletedCalls(): void {
-		const now = Date.now();
+		const now = this.#clock.now();
 		for (const [callId, record] of this.#calls.entries()) {
-			if (record.settled && record.completedAtMs !== undefined && now - record.completedAtMs > COMPLETED_POLL_TTL_MS) {
+			if (
+				record.settled &&
+				record.completedAtMs !== undefined &&
+				now - record.completedAtMs > this.#completedPollTtlMs
+			) {
 				this.#calls.delete(callId);
 			}
 		}
+	}
+
+	async #readBoundedBodyText(req: Request): Promise<{ ok: true; text: string } | { ok: false }> {
+		const contentLengthHeader = req.headers.get("content-length");
+		if (contentLengthHeader !== null) {
+			const declaredLength = Number(contentLengthHeader);
+			if (Number.isFinite(declaredLength) && declaredLength > this.#maxBodyBytes) {
+				return { ok: false };
+			}
+		}
+
+		const body = req.body;
+		if (!body) {
+			const buf = await req.arrayBuffer();
+			if (buf.byteLength > this.#maxBodyBytes) {
+				return { ok: false };
+			}
+			return { ok: true, text: new TextDecoder().decode(buf) };
+		}
+
+		const reader = body.getReader();
+		const chunks: Uint8Array[] = [];
+		let totalBytes = 0;
+
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value || value.byteLength === 0) continue;
+				totalBytes += value.byteLength;
+				if (totalBytes > this.#maxBodyBytes) {
+					await reader.cancel().catch(() => {});
+					return { ok: false };
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+
+		if (chunks.length === 0) {
+			return { ok: true, text: "" };
+		}
+		if (chunks.length === 1 && chunks[0]) {
+			return { ok: true, text: new TextDecoder().decode(chunks[0]) };
+		}
+
+		const merged = new Uint8Array(totalBytes);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return { ok: true, text: new TextDecoder().decode(merged) };
 	}
 
 	#isAuthorized(req: Request): boolean {
@@ -425,9 +503,25 @@ export class McpBridgeServer {
 			});
 		}
 
+		const bodyRead = await this.#readBoundedBodyText(req);
+		if (!bodyRead.ok) {
+			return this.#jsonResponse(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: {
+						code: -32098,
+						message: `Payload Too Large: request body exceeds ${this.#maxBodyBytes} byte limit.`,
+					},
+				},
+				413,
+				headerVersion,
+			);
+		}
+
 		let payload: unknown;
 		try {
-			payload = await req.json();
+			payload = JSON.parse(bodyRead.text) as unknown;
 		} catch {
 			return this.#jsonResponse(
 				{
@@ -589,6 +683,8 @@ export class McpBridgeServer {
 	}
 
 	async #handleAdditiveToolCall(toolName: string, args: Record<string, unknown>): Promise<McpToolResult> {
+		this.#pruneStaleCompletedCalls();
+
 		if (!this.#tools.has(toolName)) {
 			return {
 				text: `Unknown or disallowed MCP tool: "${toolName}".`,
@@ -607,12 +703,27 @@ export class McpBridgeServer {
 		};
 		this.#calls.set(callId, record);
 
+		let earlyAckDeferred = false;
+		let earlyAckStarted = false;
+		const earlyAckStartGate = Promise.withResolvers<void>();
+
 		const parkedCall: ParkedToolCall = {
 			callId,
 			toolName,
 			args,
 			resolve: result => {
 				this.resolveToolResult(callId, result);
+			},
+			deferEarlyAck: () => {
+				if (!earlyAckStarted) {
+					earlyAckDeferred = true;
+				}
+			},
+			startEarlyAckTimer: () => {
+				if (earlyAckStarted) return;
+				earlyAckStarted = true;
+				earlyAckDeferred = false;
+				earlyAckStartGate.resolve();
 			},
 		};
 
@@ -632,7 +743,46 @@ export class McpBridgeServer {
 		}
 
 		const ackMs = DELEGATION_TOOL_RE.test(toolName) ? this.#delegationEarlyAckMs : this.#earlyAckMs;
-		const outcome = await waitWithTimeout(record.deferred.promise, ackMs);
+		let waitMs = ackMs;
+
+		if (earlyAckDeferred && !earlyAckStarted) {
+			const queuedAtMs = this.#clock.now();
+			const hardCeilingMs = Math.max(ackMs, AGY_MCP_HARD_TIMEOUT_MS - 10_000);
+			const maxQueueWaitMs = Math.max(1, hardCeilingMs - ackMs);
+
+			const queueRace = waitWithTimeout(
+				Promise.race([
+					record.deferred.promise.then(value => ({ kind: "resolved" as const, value })),
+					earlyAckStartGate.promise.then(() => ({ kind: "dispatched" as const })),
+				]),
+				maxQueueWaitMs,
+			);
+			const queueOutcome = await queueRace;
+
+			if (queueOutcome.timedOut) {
+				record.handedOffToPoll = true;
+				if (record.settled && record.result) {
+					this.#calls.delete(callId);
+					return record.result;
+				}
+				return this.#buildEarlyAckResponse(callId, toolName);
+			}
+
+			if (queueOutcome.value.kind === "resolved") {
+				this.#calls.delete(callId);
+				return queueOutcome.value.value;
+			}
+
+			if (record.settled && record.result) {
+				this.#calls.delete(callId);
+				return record.result;
+			}
+
+			const elapsedMs = Math.max(0, this.#clock.now() - queuedAtMs);
+			waitMs = Math.min(ackMs, Math.max(1, hardCeilingMs - elapsedMs));
+		}
+
+		const outcome = await waitWithTimeout(record.deferred.promise, waitMs);
 
 		if (!outcome.timedOut) {
 			this.#calls.delete(callId);
@@ -647,6 +797,10 @@ export class McpBridgeServer {
 			return record.result;
 		}
 
+		return this.#buildEarlyAckResponse(callId, toolName);
+	}
+
+	#buildEarlyAckResponse(callId: string, toolName: string): McpToolResult {
 		return {
 			text: JSON.stringify({
 				status: "running",
@@ -660,6 +814,8 @@ export class McpBridgeServer {
 	}
 
 	async #handlePollCall(args: Record<string, unknown>): Promise<McpToolResult> {
+		this.#pruneStaleCompletedCalls();
+
 		const rawId = typeof args.call_id === "string" ? args.call_id : typeof args.callId === "string" ? args.callId : "";
 		const callId = rawId.trim();
 		if (!callId) {
