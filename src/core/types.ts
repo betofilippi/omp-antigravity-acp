@@ -95,6 +95,8 @@ export interface ToolResultMessage {
 	content: (TextContent | ImageContent)[];
 	isError?: boolean;
 	timestamp?: number;
+	/** Set by OMP when stale/uneventful tool-result content has been pruned in-place. */
+	prunedAt?: number;
 }
 
 export interface UsageCost {
@@ -143,6 +145,8 @@ export interface AssistantMessage {
 	errorMessage?: string;
 	errorStatus?: number;
 	errorId?: number;
+	/** Set when a failed turn hit a usage/quota limit scoped strictly to the requested model. */
+	errorModelScoped?: boolean;
 	providerPayload?: AntigravityProviderPayload;
 }
 
@@ -660,6 +664,8 @@ export interface RouteFailure {
 	message: string;
 	earliestResetAtMs?: number;
 	profileId?: string;
+	/** True when every blocked candidate failed strictly due to a per-model cooldown (`model:<id>`). */
+	modelScoped?: boolean;
 }
 
 export type RouteOutcome = ({ ok: true } & RouteDecision) | RouteFailure;
@@ -766,6 +772,13 @@ export interface ClassifiedError {
 	modelScoped?: boolean;
 }
 
+/** Per-entry digest recorded for delta-sync dedup so in-place OMP tool-result pruning stays matched. */
+export interface DeltaLedgerEntry {
+	digest: string;
+	/** Set for `toolResult` messages so pruned entries (`prunedAt !== undefined`) keep matching by call ID. */
+	toolCallId?: string;
+}
+
 export interface SessionBindingRecord {
 	ompSessionId: string;
 	agyConversationId: string;
@@ -777,6 +790,7 @@ export interface SessionBindingRecord {
 	effort?: Effort;
 	mode?: AgySessionMode;
 	lastSyncedTurnHash?: string;
+	lastSyncedDeltaLedger?: DeltaLedgerEntry[];
 	lastCompactionHash?: string;
 	updatedAtMs: number;
 }

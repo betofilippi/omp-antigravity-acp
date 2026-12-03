@@ -268,11 +268,26 @@ describe("SessionStore", () => {
 		// procA.list() immediately observes sess-b from disk (newest first) without calling reloadSync() or get().
 		expect(procA.list().map(r => r.ompSessionId)).toEqual(["sess-b", "sess-a"]);
 
-		// Canonical ACP v1 modes (`accept-edits`, `auto`) survive persistence and reload cleanly.
+		// Canonical ACP v1 modes (`accept-edits`, `auto`) and lastSyncedDeltaLedger survive persistence and reload cleanly.
 		now += 1_000;
-		procA.set({ ...base, ompSessionId: "sess-mode", agyConversationId: "agy-mode", mode: "accept-edits", updatedAtMs: now });
+		procA.set({
+			...base,
+			ompSessionId: "sess-mode",
+			agyConversationId: "agy-mode",
+			mode: "accept-edits",
+			lastSyncedTurnHash: "0123456789abcdef",
+			lastSyncedDeltaLedger: [
+				{ digest: "aaaaaaaaaaaaaaaa" },
+				{ digest: "bbbbbbbbbbbbbbbb", toolCallId: "call_1" },
+			],
+			updatedAtMs: now,
+		});
 		procA.flushSync();
 		const reloaded = new SessionStore({ rootDir: dir, clock });
 		expect(reloaded.get("sess-mode")?.mode).toBe("accept-edits");
+		expect(reloaded.get("sess-mode")?.lastSyncedDeltaLedger).toEqual([
+			{ digest: "aaaaaaaaaaaaaaaa" },
+			{ digest: "bbbbbbbbbbbbbbbb", toolCallId: "call_1" },
+		]);
 	});
 });

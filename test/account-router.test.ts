@@ -1144,4 +1144,92 @@ describe("AccountRouter", () => {
 		expect((await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" })).ok).toBe(true);
 		expect((await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" })).ok).toBe(true);
 	});
+
+	test("modelScoped 429 blocks only model:<id>, honours provider reset without weekly bucket inflation, and sets RouteFailure.modelScoped", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+
+		const sevenDaysLater = fakeClock.clock.now() + 7 * 86_400_000;
+		const fiveHoursLater = fakeClock.clock.now() + 5 * 3_600_000;
+		const weeklySnapshot = {
+			profileId: "default",
+			fetchedAtMs: fakeClock.clock.now(),
+			buckets: {
+				"gemini-weekly": {
+					id: "gemini-weekly" as const,
+					name: "Gemini Weekly",
+					group: "gemini" as const,
+					window: "weekly" as const,
+					remainingFraction: 0.75,
+					resetsAtMs: sevenDaysLater,
+				},
+			},
+		};
+		const usageService = {
+			getCached(profileId: string) {
+				return profileId === "default" ? weeklySnapshot : undefined;
+			},
+		} as unknown as AgyUsageService;
+
+		const router = new AccountRouter({
+			profileStore: store,
+			usageService,
+			clock: fakeClock.clock,
+			random: () => 0.5,
+		});
+
+		const dailyCapErr = classifyAgyError(
+			"You've reached today's per-user quota limit for gemini-4-hydrogen; it resets in 5 hours.",
+			429,
+			fakeClock.clock.now(),
+		);
+		expect(dailyCapErr.modelScoped).toBe(true);
+
+		const entry = router.recordError("default", dailyCapErr, "gemini", "gemini-4-hydrogen");
+		expect(entry?.scope).toBe("model:gemini-4-hydrogen");
+		// Must honour the provider-stated 5h daily reset rather than the 7-day gemini-weekly bucket reset!
+		expect(entry?.untilMs).toBe(fiveHoursLater);
+
+		// Sibling Gemini model on the SAME profile remains completely healthy.
+		const sibling = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		expect(sibling.ok).toBe(true);
+		if (sibling.ok) {
+			expect(sibling.profile.id).toBe("default");
+		}
+
+		// Capped model on the default profile fails closed with modelScoped: true.
+		const capped = await router.selectProfile({ modelId: "gemini-4-hydrogen", modelFamily: "gemini" });
+		expect(capped.ok).toBe(false);
+		if (!capped.ok) {
+			expect(capped.code).toBe("all_profiles_blocked");
+			expect(capped.modelScoped).toBe(true);
+			expect(capped.earliestResetAtMs).toBe(fiveHoursLater);
+		}
+
+		// Pinned profile blocked only on that model also reports modelScoped: true.
+		const pinnedCapped = await router.selectProfile({
+			explicitProfileId: "default",
+			modelId: "gemini-4-hydrogen",
+			modelFamily: "gemini",
+		});
+		expect(pinnedCapped.ok).toBe(false);
+		if (!pinnedCapped.ok) {
+			expect(pinnedCapped.code).toBe("pinned_profile_unavailable");
+			expect(pinnedCapped.modelScoped).toBe(true);
+		}
+
+		// Once a family-wide cooldown is ALSO recorded on counter:gemini, modelScoped must become false/undefined.
+		router.recordError(
+			"default",
+			classifyAgyError("⚠ Individual quota reached. Resets in 2 hours.", 429, fakeClock.clock.now()),
+			"gemini",
+			"gemini-4-hydrogen",
+		);
+		const familyBlocked = await router.selectProfile({ modelId: "gemini-4-hydrogen", modelFamily: "gemini" });
+		expect(familyBlocked.ok).toBe(false);
+		if (!familyBlocked.ok) {
+			expect(familyBlocked.modelScoped).toBeUndefined();
+		}
+	});
 });

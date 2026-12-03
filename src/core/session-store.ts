@@ -14,6 +14,7 @@ import type {
 	AgySessionMode,
 	BridgeLogger,
 	Clock,
+	DeltaLedgerEntry,
 	Effort,
 	SessionBindingRecord,
 } from "./types.ts";
@@ -114,6 +115,35 @@ export function withSyncFileLock<T>(lockPath: string, fn: () => T): T {
 	}
 }
 
+const MAX_DELTA_LEDGER_ENTRIES = 512;
+
+function sanitizeDeltaLedger(raw: unknown): DeltaLedgerEntry[] | undefined {
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
+	const entries: DeltaLedgerEntry[] = [];
+	const start = Math.max(0, raw.length - MAX_DELTA_LEDGER_ENTRIES);
+	for (let i = start; i < raw.length; i++) {
+		const item = raw[i];
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const rec = item as Record<string, unknown>;
+		if (typeof rec.digest !== "string" || rec.digest.length === 0 || rec.digest.length > 64) {
+			continue;
+		}
+		const entry: DeltaLedgerEntry = { digest: rec.digest };
+		if (typeof rec.toolCallId === "string" && rec.toolCallId.length > 0 && rec.toolCallId.length <= 256) {
+			entry.toolCallId = rec.toolCallId;
+		}
+		entries.push(entry);
+	}
+	return entries.length > 0 ? entries : undefined;
+}
+
+function cloneDeltaLedger(entries: readonly DeltaLedgerEntry[] | undefined): DeltaLedgerEntry[] | undefined {
+	if (!entries || entries.length === 0) return undefined;
+	return entries.slice(-MAX_DELTA_LEDGER_ENTRIES).map(entry =>
+		entry.toolCallId !== undefined ? { digest: entry.digest, toolCallId: entry.toolCallId } : { digest: entry.digest },
+	);
+}
+
 function sanitizeRecord(raw: unknown): SessionBindingRecord | undefined {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const rec = raw as Record<string, unknown>;
@@ -155,6 +185,10 @@ function sanitizeRecord(raw: unknown): SessionBindingRecord | undefined {
 	if (typeof rec.lastSyncedTurnHash === "string" && rec.lastSyncedTurnHash) {
 		clean.lastSyncedTurnHash = rec.lastSyncedTurnHash;
 	}
+	const sanitizedLedger = sanitizeDeltaLedger(rec.lastSyncedDeltaLedger);
+	if (sanitizedLedger) {
+		clean.lastSyncedDeltaLedger = sanitizedLedger;
+	}
 	if (typeof rec.lastCompactionHash === "string" && rec.lastCompactionHash) {
 		clean.lastCompactionHash = rec.lastCompactionHash;
 	}
@@ -176,6 +210,8 @@ function cloneRecord(record: SessionBindingRecord): SessionBindingRecord {
 	if (record.effort !== undefined) copy.effort = record.effort;
 	if (record.mode !== undefined) copy.mode = record.mode;
 	if (record.lastSyncedTurnHash !== undefined) copy.lastSyncedTurnHash = record.lastSyncedTurnHash;
+	const clonedLedger = cloneDeltaLedger(record.lastSyncedDeltaLedger);
+	if (clonedLedger) copy.lastSyncedDeltaLedger = clonedLedger;
 	if (record.lastCompactionHash !== undefined) copy.lastCompactionHash = record.lastCompactionHash;
 	return copy;
 }

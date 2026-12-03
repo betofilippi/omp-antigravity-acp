@@ -761,4 +761,149 @@ describe("buildResourceLinkBlocks & compliant resource_link integration (P1.7)",
 			text: userPrompt,
 		});
 	});
+
+	test("tolerates in-place OMP tool-result pruning (prunedAt) without re-syncing deltas or dropping cache stability", () => {
+		// 1. Pure resumed antigravity-native session: pruned toolResult from an earlier turn stays before
+		//    lastOwnAssistantIdx -> zero delta resources emitted, verbatim prompt untouched.
+		const pureBuilt = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "check foo" },
+					{
+						role: "assistant",
+						api: "antigravity-acp",
+						provider: "antigravity-native",
+						model: "gemini-4-neon",
+						content: [{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo" } }],
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: 1,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "agy_1",
+						toolName: "read",
+						content: [{ type: "text", text: "[Uneventful result elided]" }],
+						prunedAt: 100,
+						timestamp: 2,
+					},
+					{
+						role: "assistant",
+						api: "antigravity-acp",
+						provider: "antigravity-native",
+						model: "gemini-4-neon",
+						content: [{ type: "text", text: "done" }],
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: 3,
+					},
+					{ role: "user", content: "commit the changes" },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: true,
+		});
+		expect(pureBuilt.blocks).toEqual([{ type: "text", text: "commit the changes" }]);
+
+		// 2. Cross-provider / pending afterLastOwn delta: once synced, pruning a toolResult in-place
+		//    with the same toolCallId stays deduplicated via lastSyncedDeltaLedger.
+		const makeMixedMessages = (toolResult: {
+			toolCallId: string;
+			text: string;
+			prunedAt?: number;
+		}): OmpContext => ({
+			messages: [
+				{ role: "user", content: "inspect file" },
+				{
+					role: "assistant",
+					api: "openai-responses",
+					provider: "openai-codex",
+					model: "gpt-6.2-sol",
+					content: [{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } }],
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "toolUse",
+					timestamp: 1,
+				},
+				{
+					role: "toolResult",
+					toolCallId: toolResult.toolCallId,
+					toolName: "read",
+					content: [{ type: "text", text: toolResult.text }],
+					...(toolResult.prunedAt !== undefined ? { prunedAt: toolResult.prunedAt } : {}),
+					timestamp: 2,
+				},
+				{ role: "user", content: "continue" },
+			],
+		});
+
+		const firstSync = buildCompliantTurnPrompt({
+			context: makeMixedMessages({ toolCallId: "call_1", text: "x".repeat(200) }),
+			providerId: "antigravity-native",
+			isResumedSession: true,
+		});
+		expect(firstSync.blocks.some(b => b.type === "resource")).toBe(true);
+		expect(firstSync.syncedTurnHash).toMatch(/^[0-9a-f]{16}$/);
+		expect(firstSync.syncedDeltaLedger?.length).toBe(3);
+
+		// Same call pruned by OMP -> deduplicated (no redundant delta resource) & preserves hash/ledger.
+		const afterPrune = buildCompliantTurnPrompt({
+			context: makeMixedMessages({
+				toolCallId: "call_1",
+				text: "[Uneventful result elided]",
+				prunedAt: 1_765_000_000_000,
+			}),
+			providerId: "antigravity-native",
+			isResumedSession: true,
+			lastSyncedTurnHash: firstSync.syncedTurnHash,
+			lastSyncedDeltaLedger: firstSync.syncedDeltaLedger,
+		});
+		expect(afterPrune.blocks).toEqual([{ type: "text", text: "continue" }]);
+		expect(afterPrune.syncedTurnHash).toBe(firstSync.syncedTurnHash);
+		expect(afterPrune.syncedDeltaLedger).toEqual(firstSync.syncedDeltaLedger);
+
+		// Non-pruned content rewrite MUST re-sync the updated delta.
+		const rewritten = buildCompliantTurnPrompt({
+			context: makeMixedMessages({ toolCallId: "call_1", text: "different non-pruned output" }),
+			providerId: "antigravity-native",
+			isResumedSession: true,
+			lastSyncedTurnHash: firstSync.syncedTurnHash,
+			lastSyncedDeltaLedger: firstSync.syncedDeltaLedger,
+		});
+		expect(rewritten.blocks.some(b => b.type === "resource")).toBe(true);
+
+		// Pruned result belonging to a DIFFERENT toolCallId MUST re-sync.
+		const foreignPruned = buildCompliantTurnPrompt({
+			context: makeMixedMessages({
+				toolCallId: "call_other",
+				text: "[Uneventful result elided]",
+				prunedAt: 1_765_000_000_000,
+			}),
+			providerId: "antigravity-native",
+			isResumedSession: true,
+			lastSyncedTurnHash: firstSync.syncedTurnHash,
+			lastSyncedDeltaLedger: firstSync.syncedDeltaLedger,
+		});
+		expect(foreignPruned.blocks.some(b => b.type === "resource")).toBe(true);
+	});
 });

@@ -91,6 +91,7 @@ import {
 	type ClassifiedError,
 	type Clock,
 	type CooldownEntry,
+	type DeltaLedgerEntry,
 	type Effort,
 	type ModelFamily,
 	type OmpContext,
@@ -448,6 +449,7 @@ interface ActiveTurnState {
 	overflowFrom?: string;
 	overflowReason?: string;
 	syncedTurnHash?: string;
+	syncedDeltaLedger?: DeltaLedgerEntry[];
 	compactionHash?: string;
 
 	lease: EngineHostLease;
@@ -606,6 +608,7 @@ function routeFailureToClassifiedError(failure: RouteFailure): ClassifiedError {
 			retryable: false,
 			rotatable: false,
 			resetsAtMs: failure.earliestResetAtMs,
+			...(failure.modelScoped && isQuota && !isAuth ? { modelScoped: true } : {}),
 		};
 	}
 
@@ -619,6 +622,7 @@ function routeFailureToClassifiedError(failure: RouteFailure): ClassifiedError {
 			retryable: false,
 			rotatable: false,
 			resetsAtMs: failure.earliestResetAtMs,
+			...(failure.modelScoped && isQuota ? { modelScoped: true } : {}),
 		};
 	}
 
@@ -1606,6 +1610,7 @@ export class AntigravityEngine {
 						providerId: this.#providerId,
 						isResumedSession: opened.isResumedSession,
 						lastSyncedTurnHash: opened.isResumedSession ? persistedBinding?.lastSyncedTurnHash : undefined,
+						lastSyncedDeltaLedger: opened.isResumedSession ? persistedBinding?.lastSyncedDeltaLedger : undefined,
 						lastCompactionHash: opened.isResumedSession ? persistedBinding?.lastCompactionHash : undefined,
 						cwd,
 						autoExtractResourceLinks: true,
@@ -1648,6 +1653,7 @@ export class AntigravityEngine {
 						approvalMode: options?.approvalMode,
 						cwd,
 						syncedTurnHash: builtPrompt.syncedTurnHash,
+						syncedDeltaLedger: builtPrompt.syncedDeltaLedger,
 						compactionHash: builtPrompt.compactionHash,
 						lease,
 						mcpBridge,
@@ -2502,6 +2508,7 @@ export class AntigravityEngine {
 		approvalMode?: AgyApprovalMode;
 		cwd: string;
 		syncedTurnHash?: string;
+		syncedDeltaLedger?: DeltaLedgerEntry[];
 		compactionHash?: string;
 		lease: EngineHostLease;
 		mcpBridge?: EngineMcpBridge;
@@ -2529,6 +2536,7 @@ export class AntigravityEngine {
 			overflowFrom: params.route.overflowFrom,
 			overflowReason: params.route.overflowReason,
 			syncedTurnHash: params.syncedTurnHash,
+			syncedDeltaLedger: params.syncedDeltaLedger,
 			compactionHash: params.compactionHash,
 			lease: params.lease,
 			leaseReleased: false,
@@ -3578,6 +3586,7 @@ export class AntigravityEngine {
 			effort: state.modelSpec.effort,
 			mode: state.effectiveMode,
 			lastSyncedTurnHash: state.syncedTurnHash,
+			lastSyncedDeltaLedger: state.syncedDeltaLedger,
 			lastCompactionHash: state.compactionHash,
 			updatedAtMs: this.#clock.now(),
 		});

@@ -540,6 +540,9 @@ export class StepWriter {
 		this.#output.stopReason = isAborted ? "aborted" : "error";
 		this.#output.errorStatus = error.status;
 		this.#output.errorMessage = redactSecrets(error.message);
+		if (error.modelScoped === true && !isAborted) {
+			this.#output.errorModelScoped = true;
+		}
 
 		if (payload) {
 			const nativeFileOps = mergeNativeFileOps(payload.nativeFileOps, this.#nativeFileOps);

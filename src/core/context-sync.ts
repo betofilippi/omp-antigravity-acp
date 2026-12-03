@@ -24,6 +24,7 @@ import type {
 	AcpPromptContentBlock,
 	AssistantMessage,
 	ContextMessage,
+	DeltaLedgerEntry,
 	NativeFileOperation,
 	OmpContext,
 	ToolResultMessage,
@@ -150,6 +151,7 @@ export interface BuiltTurnPrompt {
 	isDeveloperReminderOnly: boolean;
 	reminderNotice?: string;
 	syncedTurnHash?: string;
+	syncedDeltaLedger?: DeltaLedgerEntry[];
 	compactionHash?: string;
 	byteLength: number;
 	truncated: boolean;
@@ -160,6 +162,8 @@ export interface BuildCompliantTurnPromptParams {
 	providerId: string;
 	isResumedSession: boolean;
 	lastSyncedTurnHash?: string;
+	/** Per-entry delta ledger from the last synced turn so in-place OMP tool-result pruning stays deduplicated. */
+	lastSyncedDeltaLedger?: readonly DeltaLedgerEntry[];
 	lastCompactionHash?: string;
 	maxFrameBytes?: number;
 	/** Max combined UTF-8 text bytes (embedded context + user text) before trimming context resources. */
@@ -750,6 +754,34 @@ function truncateUtf8ToBytes(text: string, maxBytes: number, keepTail: boolean):
 	return `${text.slice(0, lo)}${marker}`;
 }
 
+function deltaLedgerMatchesWithPruning(
+	previous: readonly DeltaLedgerEntry[] | undefined,
+	current: readonly DeltaLedgerEntry[],
+	sourceMessages: readonly ContextMessage[],
+): boolean {
+	if (!previous || previous.length !== current.length || current.length !== sourceMessages.length) {
+		return false;
+	}
+	for (let i = 0; i < current.length; i++) {
+		const prev = previous[i];
+		const curr = current[i];
+		const msg = sourceMessages[i];
+		if (!prev || !curr || !msg) return false;
+		if (
+			msg.role === "toolResult" &&
+			msg.prunedAt !== undefined &&
+			prev.toolCallId !== undefined &&
+			msg.toolCallId === prev.toolCallId
+		) {
+			continue;
+		}
+		if (prev.digest !== curr.digest) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function composeDeltaText(header: string, entries: readonly string[], omittedCount: number): string {
 	const omissionNote =
 		omittedCount > 0 ? `[${omittedCount} earlier turn(s) omitted to fit ACP frame limit]\n\n` : "";
@@ -778,6 +810,7 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 			blocks: [],
 			isDeveloperReminderOnly: false,
 			syncedTurnHash: params.lastSyncedTurnHash,
+			syncedDeltaLedger: params.lastSyncedDeltaLedger ? [...params.lastSyncedDeltaLedger] : undefined,
 			compactionHash: params.lastCompactionHash,
 			byteLength: 0,
 			truncated: false,
@@ -814,6 +847,7 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 				isDeveloperReminderOnly: true,
 				reminderNotice: DEVELOPER_REMINDER_NOTICE,
 				syncedTurnHash: params.lastSyncedTurnHash,
+				syncedDeltaLedger: params.lastSyncedDeltaLedger ? [...params.lastSyncedDeltaLedger] : undefined,
 				compactionHash: params.lastCompactionHash,
 				byteLength: 0,
 				truncated: false,
@@ -824,6 +858,7 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 			blocks: [],
 			isDeveloperReminderOnly: false,
 			syncedTurnHash: params.lastSyncedTurnHash,
+			syncedDeltaLedger: params.lastSyncedDeltaLedger ? [...params.lastSyncedDeltaLedger] : undefined,
 			compactionHash: params.lastCompactionHash,
 			byteLength: 0,
 			truncated: false,
@@ -890,20 +925,45 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 	}
 
 	const deltaEntries: string[] = [];
+	const deltaEntrySources: ContextMessage[] = [];
+	const currentDeltaLedger: DeltaLedgerEntry[] = [];
 	for (const msg of deltaSourceMessages) {
 		const formatted = formatMessageForDelta(msg);
 		if (formatted) {
 			deltaEntries.push(formatted);
+			deltaEntrySources.push(msg);
+			currentDeltaLedger.push(
+				msg.role === "toolResult"
+					? { digest: fnv1aHex(formatted), toolCallId: msg.toolCallId }
+					: { digest: fnv1aHex(formatted) },
+			);
 		}
 	}
 
 	let nextSyncedTurnHash = params.lastSyncedTurnHash;
+	let nextSyncedDeltaLedger: DeltaLedgerEntry[] | undefined = params.lastSyncedDeltaLedger
+		? [...params.lastSyncedDeltaLedger]
+		: undefined;
 	let activeDeltaEntries: string[] = [];
 	if (deltaEntries.length > 0) {
 		const fullDeltaText = composeDeltaText(deltaHeader, deltaEntries, 0);
 		const fullHash = fnv1aHex(fullDeltaText);
-		nextSyncedTurnHash = fullHash;
-		if (fullHash !== params.lastSyncedTurnHash) {
+		const exactMatch = fullHash === params.lastSyncedTurnHash;
+		const prunedMatch =
+			!exactMatch &&
+			deltaLedgerMatchesWithPruning(params.lastSyncedDeltaLedger, currentDeltaLedger, deltaEntrySources);
+
+		if (exactMatch) {
+			nextSyncedTurnHash = fullHash;
+			nextSyncedDeltaLedger = currentDeltaLedger;
+		} else if (prunedMatch) {
+			// OMP pruned stale/uneventful tool-result content in-place; preserve the previously
+			// synced hash & ledger so subsequent turns remain deduplicated without re-sending elided deltas.
+			nextSyncedTurnHash = params.lastSyncedTurnHash;
+			nextSyncedDeltaLedger = params.lastSyncedDeltaLedger ? [...params.lastSyncedDeltaLedger] : currentDeltaLedger;
+		} else {
+			nextSyncedTurnHash = fullHash;
+			nextSyncedDeltaLedger = currentDeltaLedger;
 			activeDeltaEntries = [...deltaEntries];
 		}
 	}
@@ -1190,6 +1250,7 @@ export function buildCompliantTurnPrompt(params: BuildCompliantTurnPromptParams)
 		blocks,
 		isDeveloperReminderOnly: false,
 		syncedTurnHash: nextSyncedTurnHash,
+		syncedDeltaLedger: nextSyncedDeltaLedger,
 		compactionHash: nextCompactionHash,
 		byteLength,
 		truncated,

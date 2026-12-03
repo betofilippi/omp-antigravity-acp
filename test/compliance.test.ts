@@ -15,6 +15,7 @@ import {
 	assertHonestClientInfo,
 	classifyAgyError,
 	detectDeceptiveEndTurnNotice,
+	isModelScopedQuotaText,
 	redactSecrets,
 	sanitizeMcpSchema,
 } from "../src/core/compliance.ts";
@@ -555,5 +556,52 @@ describe("Google Antigravity ToS §6 Compliance Guardrails", () => {
 		expect(promptCount).toBe(1);
 		expect(recordedErrors).toEqual([{ kind: "tos_violation", status: 403, rotatable: false }]);
 		expect(notices.some(n => n.level === "error")).toBe(true);
+	});
+
+	test("classifies per-model daily/rate quota caps as modelScoped while keeping account/family caps family-scoped", () => {
+		const now = 1_765_000_000_000;
+
+		const dailyCap = classifyAgyError(
+			"You've reached today's per-user quota limit for gemini-4-hydrogen; it resets in 5h 18m.",
+			429,
+			now,
+		);
+		expect(dailyCap.kind).toBe("quota_exhausted");
+		expect(dailyCap.status).toBe(429);
+		expect(dailyCap.rotatable).toBe(true);
+		expect(dailyCap.modelScoped).toBe(true);
+		expect(dailyCap.resetsAtMs).toBe(now + (5 * 60 + 18) * 60_000);
+
+		const modelLimit = classifyAgyError(
+			"You have reached the rate limit for this model. Your limit will reset in 30 minutes.",
+			undefined,
+			now,
+		);
+		expect(modelLimit.status).toBe(429);
+		expect(modelLimit.modelScoped).toBe(true);
+
+		const deceptiveDailyCap = detectDeceptiveEndTurnNotice(
+			"You've reached today's per-user quota limit for gemini-4-neon; it resets in 2 hours.",
+			now,
+		);
+		expect(deceptiveDailyCap?.kind).toBe("quota_exhausted");
+		expect(deceptiveDailyCap?.modelScoped).toBe(true);
+		expect(deceptiveDailyCap?.resetsAtMs).toBe(now + 2 * 3_600_000);
+
+		// Negative cases: account/family-wide limits, ambiguous free-model limits, and zero-allowance refusals MUST NOT be modelScoped.
+		const familyQuota = classifyAgyError("⚠ Individual quota reached. Resets in 2 hours, 38 minutes.", 429, now);
+		expect(familyQuota.kind).toBe("quota_exhausted");
+		expect(familyQuota.modelScoped).toBeUndefined();
+
+		const overallLimit = classifyAgyError("Reached overall message rate limit. Resets in 13 minutes.", 429, now);
+		expect(overallLimit.modelScoped).toBeUndefined();
+
+		expect(isModelScopedQuotaText("Reached free model rate limit. Resets in 3 minutes.")).toBe(false);
+		expect(
+			isModelScopedQuotaText(
+				"Model gemini-4-hydrogen is not supported for per-user quota requests: your account has no daily allowance for it.",
+			),
+		).toBe(false);
+		expect(isModelScopedQuotaText("RESOURCE_EXHAUSTED: Quota exceeded")).toBe(false);
 	});
 });

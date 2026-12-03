@@ -130,6 +130,8 @@ interface ProfileHealthEvaluation {
 	halfOpenScopes: CooldownScope[];
 	reason?: string;
 	resetAtMs?: number;
+	/** True when hardBlocked strictly due to a per-model cooldown (`model:<id>`), not account/family. */
+	modelScopedBlocked?: boolean;
 }
 
 // ============================================================================
@@ -282,6 +284,7 @@ export class AccountRouter {
 					code: "pinned_profile_unavailable",
 					profileId: pinnedProfile.id,
 					earliestResetAtMs: health.resetAtMs,
+					...(health.modelScopedBlocked ? { modelScoped: true } : {}),
 					message: formatUnavailableMessage(
 						`Pinned profile "${pinnedProfile.id}" is unavailable`,
 						health.reason,
@@ -370,11 +373,13 @@ export class AccountRouter {
 				}
 
 				const earliestResetAtMs = minDefined(stickyHealth.resetAtMs, overflowAttempt.earliestResetAtMs);
+				const allModelScoped = Boolean(stickyHealth.modelScopedBlocked && overflowAttempt.allBlockedModelScoped);
 				return {
 					ok: false,
 					code: "all_profiles_blocked",
 					profileId: stickyProfile.id,
 					earliestResetAtMs,
+					...(allModelScoped ? { modelScoped: true } : {}),
 					message: formatUnavailableMessage(
 						`Sticky profile "${stickyProfile.id}" and all eligible overflow profiles are blocked`,
 						stickyHealth.reason,
@@ -450,11 +455,13 @@ export class AccountRouter {
 
 		// 5. Fail closed when all eligible profiles are blocked.
 		const earliestResetAtMs = minDefined(primaryHealth.resetAtMs, overflowAttempt.earliestResetAtMs);
+		const allModelScoped = Boolean(primaryHealth.modelScopedBlocked && overflowAttempt.allBlockedModelScoped);
 		return {
 			ok: false,
 			code: "all_profiles_blocked",
 			profileId: primaryProfile?.id ?? primaryId,
 			earliestResetAtMs,
+			...(allModelScoped ? { modelScoped: true } : {}),
 			message: formatUnavailableMessage(
 				`All eligible profiles for "${primaryId}" are currently blocked`,
 				primaryHealth.reason,
@@ -539,14 +546,19 @@ export class AccountRouter {
 			return { ...entry };
 		}
 
-		// 3. Quota / rate-limit errors: counter-scoped cooldown with longest-wins MAX merge.
+		// 3. Quota / rate-limit errors: model-scoped (`model:<id>`) or family-scoped (`counter:<family>`).
 		if (error.kind === "quota_exhausted" || error.kind === "rate_limit") {
-			const scope: CooldownScope = error.modelScoped && modelId ? `model:${modelId}` : `counter:${modelFamily}`;
+			const isModelScoped = Boolean(error.modelScoped && modelId);
+			const scope: CooldownScope = isModelScoped ? `model:${modelId}` : `counter:${modelFamily}`;
 			const key = cooldownKey(profileId, scope);
 			const prev = this.#cooldowns.get(key);
 			const nextErrors = (prev?.consecutiveErrors ?? 0) + 1;
 			const backoffMs = this.#computeBackoffWithJitterMs(nextErrors);
-			const cachedQuotaResetMs = this.#findCachedQuotaResetMs(profileId, modelFamily, nowMs);
+			// A model-scoped daily/rate cap honours the provider-stated reset (or backoff)
+			// rather than an account/family usage-report window (e.g. a 7-day weekly bucket).
+			const cachedQuotaResetMs = isModelScoped
+				? undefined
+				: this.#findCachedQuotaResetMs(profileId, modelFamily, nowMs);
 
 			const prevUntil = prev?.state === "cooldown_timed" ? (prev.untilMs ?? 0) : 0;
 			const untilMs = Math.max(
@@ -1026,8 +1038,9 @@ export class AccountRouter {
 		request: RouteRequest;
 		nowMs: number;
 		requireAboveSoftReserve: boolean;
-	}): Promise<{ decision?: RouteOutcome; earliestResetAtMs?: number }> {
+	}): Promise<{ decision?: RouteOutcome; earliestResetAtMs?: number; allBlockedModelScoped: boolean }> {
 		let earliestResetAtMs: number | undefined;
+		let allBlockedModelScoped = true;
 		let softFallback: { profile: AccountProfile; health: ProfileHealthEvaluation } | undefined;
 
 		for (const candidateId of params.overflowList) {
@@ -1043,6 +1056,9 @@ export class AccountRouter {
 			const health = await this.#evaluateProfileHealth(candidate, params.request, params.nowMs);
 			if (health.hardBlocked) {
 				earliestResetAtMs = minDefined(earliestResetAtMs, health.resetAtMs);
+				if (!health.modelScopedBlocked) {
+					allBlockedModelScoped = false;
+				}
 				continue;
 			}
 
@@ -1071,6 +1087,7 @@ export class AccountRouter {
 					halfOpenScopes: health.halfOpenScopes,
 				}),
 				earliestResetAtMs,
+				allBlockedModelScoped,
 			};
 		}
 
@@ -1088,10 +1105,11 @@ export class AccountRouter {
 					halfOpenScopes: softFallback.health.halfOpenScopes,
 				}),
 				earliestResetAtMs,
+				allBlockedModelScoped,
 			};
 		}
 
-		return { earliestResetAtMs };
+		return { earliestResetAtMs, allBlockedModelScoped };
 	}
 
 	async #evaluateProfileHealth(
@@ -1152,7 +1170,16 @@ export class AccountRouter {
 		}
 
 		const halfOpenScopes: CooldownScope[] = [];
-		const scopesToCheck: CooldownScope[] = [`model:${request.modelId}`, `counter:${request.modelFamily}`];
+		const familyScope: CooldownScope = `counter:${request.modelFamily}`;
+		const familyEntry = this.#cooldowns.get(cooldownKey(profile.id, familyScope));
+		const familyHardBlocked = Boolean(
+			familyEntry &&
+				(familyEntry.state === "auth_required" ||
+					(familyEntry.state === "cooldown_timed" &&
+						familyEntry.untilMs !== undefined &&
+						familyEntry.untilMs > nowMs)),
+		);
+		const scopesToCheck: CooldownScope[] = [`model:${request.modelId}`, familyScope];
 
 		for (const scope of scopesToCheck) {
 			const entry = this.#cooldowns.get(cooldownKey(profile.id, scope));
@@ -1177,6 +1204,7 @@ export class AccountRouter {
 						halfOpenScopes: [],
 						reason: entry.reason ?? `cooldown active on ${scope}`,
 						resetAtMs: entry.untilMs,
+						modelScopedBlocked: scope.startsWith("model:") && !familyHardBlocked,
 					};
 				}
 				entry.state = "half_open";
@@ -1206,6 +1234,7 @@ export class AccountRouter {
 							halfOpenScopes: [],
 							reason: `half-open probe already in flight on ${scope}`,
 							resetAtMs: startedAt + this.#halfOpenProbeTtlMs,
+							modelScopedBlocked: scope.startsWith("model:") && !familyHardBlocked,
 						};
 					}
 				}

@@ -545,4 +545,50 @@ describe("StepWriter", () => {
 		expect(offMsg.content).toEqual([{ type: "text", text: "Quiet result." }]);
 		expect(offMsg.providerPayload?.nativeFileOps).toEqual([{ kind: "write", path: "src/off.ts" }]);
 	});
+
+	test("propagates errorModelScoped on model-scoped quota failures and omits it on account-wide or aborted failures", () => {
+		const scopedStream = createLocalAssistantMessageEventStream();
+		const scopedWriter = new StepWriter({ stream: scopedStream, model: TEST_MODEL });
+		const scopedMsg = scopedWriter.fail({
+			kind: "quota_exhausted",
+			status: 429,
+			code: "RESOURCE_EXHAUSTED",
+			message: "You've reached today's per-user quota limit for gemini-4-neon; it resets in 4h.",
+			retryable: true,
+			rotatable: true,
+			modelScoped: true,
+		});
+		expect(scopedMsg.stopReason).toBe("error");
+		expect(scopedMsg.errorStatus).toBe(429);
+		expect(scopedMsg.errorModelScoped).toBe(true);
+
+		const abortedStream = createLocalAssistantMessageEventStream();
+		const abortedWriter = new StepWriter({ stream: abortedStream, model: TEST_MODEL });
+		const abortedMsg = abortedWriter.fail(
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "aborted",
+				retryable: false,
+				rotatable: false,
+				modelScoped: true,
+			},
+			true,
+		);
+		expect(abortedMsg.stopReason).toBe("aborted");
+		expect(abortedMsg.errorModelScoped).toBeUndefined();
+
+		const familyStream = createLocalAssistantMessageEventStream();
+		const familyWriter = new StepWriter({ stream: familyStream, model: TEST_MODEL });
+		const familyMsg = familyWriter.fail({
+			kind: "quota_exhausted",
+			status: 429,
+			code: "RESOURCE_EXHAUSTED",
+			message: "Individual quota reached. Resets in 2 hours.",
+			retryable: true,
+			rotatable: true,
+		});
+		expect(familyMsg.errorModelScoped).toBeUndefined();
+	});
 });

@@ -229,7 +229,33 @@ const TOS_VIOLATION_RE =
 	/\b(TOS_VIOLATION|terms of service|account.*suspend|access.*suspend|violation of.*terms|policy violation)\b/i;
 
 const QUOTA_EXHAUSTED_RE =
-	/\b(individual quota reached|quota reached|quota exceeded|RESOURCE_EXHAUSTED|rate limit exceeded|usage limit reached|resets in\s+\d)\b/i;
+	/\b(individual quota reached|quota reached|quota exceeded|RESOURCE_EXHAUSTED|rate limit exceeded|usage limit reached|per[- ]user\s+(?:daily\s+)?quota\s+limit|limit\s+for\s+this\s+model|resets in\s+\d)\b/i;
+
+const ACCOUNT_WIDE_LIMIT_RE =
+	/\b(overall\s+(?:message\s+)?(?:rate|usage|quota)\s+limit|account[- ]wide|workspace\s+(?:quota|rate|usage)\s+limit|all\s+models|free\s+model\s+rate\s+limit|not\s+supported\s+for\s+per[- ]user\s+quota|no\s+daily\s+allowance)\b/i;
+
+const MODEL_SCOPED_LIMIT_PATTERNS: readonly RegExp[] = [
+	/\b(?:rate|usage|quota|daily)\s+limit\s+for\s+this\s+model\b/i,
+	/\blimit\s+for\s+this\s+model\b/i,
+	/\bper[- ]model\s+(?:quota|rate|usage|daily)\b/i,
+	/\bper[- ]user\s+(?:daily\s+)?quota\s+limit\s+for\s+\S+/i,
+	/\btoday'?s\s+(?:per[- ]user\s+)?(?:quota|usage|rate)\s+limit\s+for\s+\S+/i,
+	/\bdaily\s+(?:quota|usage|rate|request)\s+limit\s+(?:exceeded|reached)\s+for\s+(?:model\s+)?\S+/i,
+	/\bquota\s+(?:limit\s+)?(?:exceeded|reached)\s+for\s+model\s+\S+/i,
+	/\bmodel\s+['"`]?[a-z0-9._:/-]+['"`]?\s+(?:has\s+reached|reached|exceeded)\s+(?:its\s+)?(?:daily\s+)?(?:quota|rate|usage)\s+limit\b/i,
+];
+
+/**
+ * Whether a 429 / quota refusal explicitly scopes the cap to the requested model
+ * alone (e.g. Gemini per-user daily quota pool or "limit for this model"), so
+ * cooldown bookkeeping blocks only `model:<id>` instead of the whole family pool.
+ */
+export function isModelScopedQuotaText(message: string): boolean {
+	const trimmed = message.trim();
+	if (!trimmed) return false;
+	if (ACCOUNT_WIDE_LIMIT_RE.test(trimmed)) return false;
+	return MODEL_SCOPED_LIMIT_PATTERNS.some(pattern => pattern.test(trimmed));
+}
 
 const AUTH_REQUIRED_RE =
 	/\b(UNAUTHENTICATED|not authenticated|login required|authentication required|invalid credentials|token expired|code\s*401)\b/i;
@@ -307,7 +333,8 @@ export function classifyAgyError(
 
 	if (statusHint === 429 || QUOTA_EXHAUSTED_RE.test(safeMessage)) {
 		const resetsAtMs = parseResetTimeHintMs(safeMessage, nowMs);
-		const isQuota = /quota|usage limit|resets in/i.test(safeMessage);
+		const isQuota = /quota|usage limit|resets in|daily\s+limit/i.test(safeMessage);
+		const modelScoped = isModelScopedQuotaText(safeMessage) ? true : undefined;
 		return {
 			kind: isQuota ? "quota_exhausted" : "rate_limit",
 			status: 429,
@@ -316,6 +343,7 @@ export function classifyAgyError(
 			retryable: true,
 			rotatable: true,
 			resetsAtMs,
+			...(modelScoped ? { modelScoped: true } : {}),
 		};
 	}
 
@@ -343,7 +371,8 @@ export function detectDeceptiveEndTurnNotice(
 	if (
 		/⚠\s*Individual quota reached/i.test(trimmed) ||
 		/^Individual quota reached\b/i.test(trimmed) ||
-		(/\bquota reached\b/i.test(trimmed) && /\bresets in\b/i.test(trimmed))
+		(/\bquota reached\b/i.test(trimmed) && /\bresets in\b/i.test(trimmed)) ||
+		(isModelScopedQuotaText(trimmed) && /\bresets in\b/i.test(trimmed))
 	) {
 		return classifyAgyError(trimmed, 429, nowMs);
 	}
