@@ -60,7 +60,7 @@ Before cutting PR branches, coordinate with these active threads so work stays a
 
 ## 2. Pre-PR Engineering & Compliance Checklist
 
-Current standalone baseline verified on `omp 19.4.1` + `agy 1.5.22`: **153 pass / 0 fail (1,415 assertions across 14 files), `tsc --noEmit` 0 errors, `oxlint src test` 0 warnings / 0 errors, KDL compilers PASS**.
+Current standalone baseline verified on `omp 19.4.1` + `agy 1.5.22`: **259 pass / 0 fail (2,491 assertions across 17 files), `tsc --noEmit` 0 errors, `oxlint src test` 0 warnings / 0 errors, KDL compilers PASS**.
 
 Before opening any PR on `can1357/oh-my-pi`:
 

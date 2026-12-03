@@ -1456,7 +1456,8 @@ describe("Antigravity universal OMP capabilities", () => {
 		expect((workflowTool.parameters.properties as Record<string, unknown>).extra_directories).toBeDefined();
 		expect(browserTool.loadMode).toBe("discoverable");
 		expect(browserTool.approval).toBe("exec");
-		expect(browserTool.description).toContain("operar-janela-electron-dev-nxt");
+		expect(browserTool.description).toContain("fail-closed in headless mode");
+		expect(browserTool.description).toContain("CAPTCHAs");
 
 		// Live onUpdate progress forwarding
 		const updates: OmpRegisteredToolResult[] = [];

@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Google ToS-compliant native Agent Client Protocol (ACP) bridge and multi-profile account router for oh-my-pi (omp).",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/betofilippi/omp-antigravity-acp.git"
+  },
+  "homepage": "https://github.com/betofilippi/omp-antigravity-acp#readme",
+  "bugs": {
+    "url": "https://github.com/betofilippi/omp-antigravity-acp/issues"
+  },
   "type": "module",
   "main": "./src/omp-extension/omp-antigravity-acp.ts",
   "exports": {

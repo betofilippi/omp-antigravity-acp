@@ -689,7 +689,7 @@ export function buildAgyToolDefinitions(
 			name: "antigravity_browser",
 			label: "Antigravity Browser",
 			description:
-				"Delegate external web browsing and live page verification to Google Antigravity's native `/browser` subagent (strictly fail-closed in headless mode; forwards permission/elicitation prompts interactively; never solves or bypasses CAPTCHAs or anti-bot challenges). Prefer `operar-janela-electron-dev-nxt` (`nxt-janela`) for NXT Electron UI/app/Design System development; use `antigravity_browser` for external web browsing/verification from models without a native browser.",
+				"Delegate external web browsing and live page verification to Google Antigravity's native `/browser` subagent (strictly fail-closed in headless mode; forwards permission/elicitation prompts interactively; never solves or bypasses CAPTCHAs or anti-bot challenges). Use `antigravity_browser` for external web browsing and live verification from models without a native browser.",
 			loadMode: "discoverable",
 			approval: "exec",
 			strict: false,

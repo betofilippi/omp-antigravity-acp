@@ -58,4 +58,4 @@ On **Dec 1, 2026 (UTC)**, Google revised **Antigravity Additional Terms of Servi
    - **PR 1**: Core `antigravity-acp` provider (`agy 1.5.22+`), KDL catalog (`providers/antigravity-acp.kdl`, `auth/antigravity-acp.kdl` — already passing OMP 19.4.1's `compileProviders`/`compileCascade`/`compileAuth`), and `UsageProvider` / `CredentialRankingStrategy`.
    - **PR 2**: Compliant multi-profile account router + `/agy` slash command integration (and optionally the 5-line `main.ts` extension `:effort` deferral fix).
 
-Working reference implementation (`omp-antigravity-acp`) is already verified live on `omp 19.4.1` and `agy 1.5.22` (**153 passing contract/E2E tests, 1,415 assertions, 0 `tsc` errors, 0 `oxlint` warnings/errors**).
+Working reference implementation (`omp-antigravity-acp`) is already verified live on `omp 19.4.1` and `agy 1.5.22` (**259 passing contract/E2E tests, 2,491 assertions, 0 `tsc` errors, 0 `oxlint` warnings/errors**).
