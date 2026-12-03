@@ -246,6 +246,7 @@ function sendServerRequest(method, params) {
 let nextSessionSeq = 1;
 const sessions = new Map();
 const cancelWaiters = new Map();
+const abortSettledWaiters = new Map();
 
 // Concurrent barrier state for Scenario 4
 let inFlightPrompts = 0;
@@ -545,7 +546,9 @@ async function handlePrompt(id, params) {
 		// SCENARIO 6: Instant AbortSignal -> session/cancel + host stays healthy
 		if (text.includes("SCENARIO_6_ABORT")) {
 			const cancelDeferred = Promise.withResolvers();
+			const settledDeferred = Promise.withResolvers();
 			cancelWaiters.set(sessionId, cancelDeferred);
+			abortSettledWaiters.set(sessionId, settledDeferred);
 
 			sendUpdate(sessionId, {
 				sessionUpdate: "agent_thought_chunk",
@@ -564,10 +567,18 @@ async function handlePrompt(id, params) {
 				id,
 				result: { stopReason: outcome === "cancelled" ? "cancelled" : "end_turn" },
 			});
+			settledDeferred.resolve(undefined);
+			abortSettledWaiters.delete(sessionId);
 			return;
 		}
 
 		if (text.includes("SCENARIO_6_RECOVERY")) {
+			// Wait for the already-cancelled prior prompt on this session to flush its settled trace/frame
+			// (mirrors real agy serializing turn settlement on the same session after session/cancel).
+			const priorSettling = abortSettledWaiters.get(sessionId);
+			if (priorSettling) {
+				await priorSettling.promise;
+			}
 			sendUpdate(sessionId, {
 				sessionUpdate: "agent_message_chunk",
 				content: { type: "text", text: "HOST_HEALTHY_AFTER_CANCEL|PID=" + process.pid },
