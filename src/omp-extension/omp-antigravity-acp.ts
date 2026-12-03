@@ -2813,11 +2813,13 @@ export function createAntigravityExtension(
 
 /**
  * Default OMP extension factory entrypoint.
+ *
+ * Registers clean canonical model IDs by default (`gemini-4-neon`,
+ * `antigravity-image-generator`, `google`). Side-by-side `-teste` labeling
+ * remains opt-in via `OMP_ANTIGRAVITY_TEST_TAG=1`.
  */
 export default function antigravityAcpExtension(pi: OmpExtensionApi): void {
-	const providerId = process.env.OMP_ANTIGRAVITY_PROVIDER_ID?.trim() || DEFAULT_PROVIDER_ID;
-	const testModelTag =
-		process.env.OMP_ANTIGRAVITY_TEST_TAG !== "0" && providerId !== "antigravity";
+	const testModelTag = process.env.OMP_ANTIGRAVITY_TEST_TAG === "1";
 	const instance = createAntigravityExtension({ testModelTag });
 	instance.register(pi);
 }

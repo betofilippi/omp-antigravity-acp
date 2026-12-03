@@ -79,7 +79,7 @@ modelRoles:
 | `OMP_ANTIGRAVITY_BINARY` | `agy` | Path to the user-installed `agy` binary. |
 | `OMP_ANTIGRAVITY_ROOT_DIR` | `~/.omp/agent/antigravity-acp` | Directory for `profiles.json`, `sessions.json`, `router-state.json`, and isolated profiles (`0700`/`0600`). |
 | `OMP_ANTIGRAVITY_APPROVAL_MODE` | `default` | Permission handling for native `agy` tools (`default`, `accept-edits`, `auto`, `plan`; legacy `auto_edit`/`yolo` normalized). |
-| `OMP_ANTIGRAVITY_TEST_TAG` | *(auto when side-by-side)* | Set `0` to disable `-teste` / `🧪` side-by-side test labeling, or `1` to force it. |
+| `OMP_ANTIGRAVITY_TEST_TAG` | `0` (off) | Set `1` to opt into `-teste` / `🧪` side-by-side test labeling. |
 | `OMP_ANTIGRAVITY_NXT_POLICY` | *(auto if file exists)* | Set `0` to disable optional `~/.omp/agent/billing-policy.json` auto-loading. |
 | `--agy-profile`, `--agy-mode`, `--agy-sandbox` | *(unset)* | Optional OMP extension CLI flags (`Alt+G` opens the interactive `/agy panel`). |
 

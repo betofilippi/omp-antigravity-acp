@@ -1595,6 +1595,22 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 		expect(resolved.modelSlug).toBe("gemini-4-neon-xhigh");
 
 		expect(formatStatusBadge({ profileId: "default", testModelTag: true })).toBe("[🧪 default]");
+
+		// Default registration without testModelTag keeps canonical clean IDs (no `-teste` suffix).
+		const cleanInstance = createAntigravityExtension({
+			rootDir: makeTempDir("omp-agy-clean-ids-"),
+			runner,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+		const cleanHarness = createMockOmpApi();
+		cleanInstance.register(cleanHarness.api);
+		const cleanProvider = cleanHarness.providers.get(DEFAULT_PROVIDER_ID);
+		expect(cleanProvider?.models?.some(m => m.id === "gemini-4-neon")).toBe(true);
+		expect(cleanProvider?.models?.some(m => m.id === "antigravity-image-generator")).toBe(true);
+		expect(cleanProvider?.models?.some(m => m.id.endsWith("-teste"))).toBe(false);
+		expect(cleanProvider?.rules?.["image-model"]).toBe("antigravity-image-generator");
 	});
 
 	test("/antigravity silence configures and persists silenceWarningMs (minutes or off)", async () => {
