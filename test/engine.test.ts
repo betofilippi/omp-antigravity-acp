@@ -1914,4 +1914,79 @@ describe("AntigravityEngine", () => {
 		expect(messages[1]).toContain("20m");
 		await harness.engine.shutdown();
 	});
+
+	test("does not persist ephemeral or :side: sessions to sessions.json while preserving in-memory :side:conversation continuity", async () => {
+		let promptCount = 0;
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				promptCount += 1;
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: `reply-${promptCount}`,
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		// 1. Ephemeral turn (no sessionId) -> succeeds, NOT persisted to sessions.json
+		const ephRes = await harness.engine
+			.streamSimple(TEST_MODEL, { messages: [{ role: "user", content: "one-shot" }] }, { cwd: "/repo" })
+			.result();
+		expect(ephRes.stopReason).toBe("stop");
+		expect(harness.sessionStore.list()).toHaveLength(0);
+		expect(fs.existsSync(harness.sessionStore.filePath)).toBe(false);
+
+		// 2. OMP side-query (`:side:<snowflake>`) -> succeeds, NOT persisted to sessions.json
+		const sideRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "side query" }] },
+				{ sessionId: "01a233f6-6253-737f-8382-4e04af98728b:side:15e5795434b2ec45", cwd: "/repo" },
+			)
+			.result();
+		expect(sideRes.stopReason).toBe("stop");
+		expect(harness.sessionStore.list()).toHaveLength(0);
+		expect(fs.existsSync(harness.sessionStore.filePath)).toBe(false);
+
+		// 3. Multi-turn `:side:conversation:<key>` reuses live ACP session in-memory, STILL not persisted to disk
+		const sideConvId = "01a233f6-6253-737f-8382-4e04af98728b:side:conversation:btw-1";
+		const sideConv1 = await harness.engine
+			.streamSimple(TEST_MODEL, { messages: [{ role: "user", content: "btw 1" }] }, { sessionId: sideConvId, cwd: "/repo" })
+			.result();
+		const sideConv2 = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [
+						{ role: "user", content: "btw 1" },
+						sideConv1,
+						{ role: "user", content: "btw 2" },
+					],
+				},
+				{ sessionId: sideConvId, cwd: "/repo" },
+			)
+			.result();
+		expect(sideConv1.stopReason).toBe("stop");
+		expect(sideConv2.stopReason).toBe("stop");
+		expect(sideConv1.providerPayload?.conversationId).toBe(sideConv2.providerPayload?.conversationId);
+		expect(harness.sessionStore.list()).toHaveLength(0);
+
+		// 4. Normal named main session IS persisted synchronously
+		const mainId = "01a233f6-6253-737f-8382-4e04af98728b";
+		const mainRes = await harness.engine
+			.streamSimple(TEST_MODEL, { messages: [{ role: "user", content: "main turn" }] }, { sessionId: mainId, cwd: "/repo" })
+			.result();
+		expect(mainRes.stopReason).toBe("stop");
+		expect(harness.sessionStore.list().map(r => r.ompSessionId)).toEqual([mainId]);
+
+		// Router state persistence also omits :side: sticky pins
+		harness.accountRouter.saveState();
+		const routerJson = JSON.parse(fs.readFileSync(harness.accountRouter.statePath, "utf8")) as {
+			sessionPins: Array<{ sessionId: string }>;
+		};
+		expect(routerJson.sessionPins.map(p => p.sessionId)).toEqual([mainId]);
+
+		await harness.engine.shutdown();
+	});
 });

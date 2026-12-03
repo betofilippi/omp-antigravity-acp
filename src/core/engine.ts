@@ -58,7 +58,7 @@ import {
 } from "./mcp-bridge.ts";
 import type { AcpConfigResolution, ResolvedAgyModelSpec } from "./models.ts";
 import type { ProfileEnvBuild } from "./profiles.ts";
-import { SessionStore } from "./session-store.ts";
+import { isTransientSessionId, SessionStore } from "./session-store.ts";
 import { StepWriter, type StepDisplayMode } from "./step-writer.ts";
 import type {
 	AccountProfile,
@@ -948,15 +948,17 @@ export class AntigravityEngine {
 			}
 
 			// 5. Restore sticky profile binding from durable SessionStore (survives omp -c restarts).
+			// Ephemeral (`!options.sessionId`) and OMP side-query (`:side:`) sessions stay in-memory only.
 			const cwd = options?.cwd ?? process.cwd();
-			const persistedBinding = this.#sessionStore.get(sessionKey);
+			const isPersistentSession = !isEphemeral && !isTransientSessionId(sessionKey);
+			const persistedBinding = isPersistentSession ? this.#sessionStore.get(sessionKey) : undefined;
 			if (persistedBinding) {
 				this.#accountRouter.restoreStickyBinding(sessionKey, persistedBinding.profileHash);
 			}
 
 			// 6. Route profile selection.
 			const routeRequest: RouteRequest = {
-				sessionId: sessionKey,
+				sessionId: isEphemeral ? undefined : sessionKey,
 				cwd,
 				modelId: modelSpec.baseId,
 				modelFamily: modelSpec.family,
@@ -2346,7 +2348,7 @@ export class AntigravityEngine {
 		const finalReason: "stop" | "length" = mappedStop === "length" ? "length" : "stop";
 		const payload = this.#buildPayload(state);
 
-		this.#cleanupCompletedState(state, { keepLiveSession: true });
+		this.#cleanupCompletedState(state, { keepLiveSession: !state.isEphemeral });
 
 		if (writer && !writer.finished) {
 			writer.finish(finalReason, payload);
@@ -2380,7 +2382,7 @@ export class AntigravityEngine {
 		const writer = state.writer;
 		const payload = this.#buildPayload(state);
 
-		this.#cleanupCompletedState(state, { keepLiveSession: true });
+		this.#cleanupCompletedState(state, { keepLiveSession: !state.isEphemeral });
 
 		if (writer && !writer.finished) {
 			writer.fail(error, true, payload);
@@ -2449,6 +2451,9 @@ export class AntigravityEngine {
 	}
 
 	#persistSessionBindingSync(state: ActiveTurnState): void {
+		if (state.isEphemeral || isTransientSessionId(state.sessionKey)) {
+			return;
+		}
 		this.#sessionStore.set({
 			ompSessionId: state.sessionKey,
 			agyConversationId: state.agySessionId,

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { hashProfilePin } from "../src/core/compliance.ts";
-import { SessionStore } from "../src/core/session-store.ts";
+import { isTransientSessionId, SessionStore } from "../src/core/session-store.ts";
 import type { SessionBindingRecord } from "../src/core/types.ts";
 
 const tempDirs: string[] = [];
@@ -191,5 +191,52 @@ describe("SessionStore", () => {
 		bounded.flushSync();
 		expect(bounded.list().map(r => r.ompSessionId)).toEqual(["sess-C", "sess-B"]);
 		expect(fs.readdirSync(dir)).toEqual(["sessions.json"]);
+	});
+
+	test("isTransientSessionId classifies ephemeral and :side: keys and flushSync strips transient records", () => {
+		expect(isTransientSessionId("")).toBe(true);
+		expect(isTransientSessionId("ephemeral_1234")).toBe(true);
+		expect(isTransientSessionId("01a233f6-6253-737f-8382-4e04af98728b:side:15e5795434b2ec45")).toBe(true);
+		expect(isTransientSessionId("01a233f6-6253-737f-8382-4e04af98728b:side:conversation:btw")).toBe(true);
+		expect(isTransientSessionId("01a233f6-6253-737f-8382-4e04af98728b")).toBe(false);
+
+		const dir = makeTempDir();
+		const base = {
+			profileId: "personal",
+			profileHash: hashProfilePin("antigravity-native", "personal"),
+			cwd: "/workspace",
+			modelId: "gemini-4-neon-teste",
+			modelSlug: "gemini-4-neon",
+			updatedAtMs: 1_765_000_000_000,
+		};
+
+		// Seed legacy disk file containing stale :side: and ephemeral_ records alongside a main session
+		const sessionsPath = path.join(dir, "sessions.json");
+		fs.writeFileSync(
+			sessionsPath,
+			JSON.stringify(
+				{
+					version: 1,
+					sessions: {
+						"main-1": { ...base, ompSessionId: "main-1", agyConversationId: "agy-main-1" },
+						"main-1:side:abc123": { ...base, ompSessionId: "main-1:side:abc123", agyConversationId: "agy-side" },
+						ephemeral_xyz: { ...base, ompSessionId: "ephemeral_xyz", agyConversationId: "agy-eph" },
+					},
+				},
+				null,
+				2,
+			),
+			{ mode: 0o600 },
+		);
+
+		const clock = { now: () => 1_765_000_002_000 };
+		const store = new SessionStore({ rootDir: dir, clock });
+		store.set({ ...base, ompSessionId: "main-2", agyConversationId: "agy-main-2", updatedAtMs: 1_765_000_001_000 });
+		store.flushSync();
+
+		const onDisk = JSON.parse(fs.readFileSync(sessionsPath, "utf8")) as {
+			sessions: Record<string, unknown>;
+		};
+		expect(Object.keys(onDisk.sessions).sort()).toEqual(["main-1", "main-2"]);
 	});
 });

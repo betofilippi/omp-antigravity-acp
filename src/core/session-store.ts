@@ -44,6 +44,18 @@ const LOCK_WAIT_MS = 250;
 const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 /**
+ * Returns true for transient/ephemeral OMP session keys that should not be
+ * persisted to durable disk stores (`sessions.json`, `router-state.json`):
+ * - synthetic no-session keys (`ephemeral_<uuid>`)
+ * - OMP side-query / `/btw` / handoff side-conversation keys (`<id>:side:<...>`)
+ */
+export function isTransientSessionId(sessionId: string): boolean {
+	const trimmed = sessionId.trim();
+	if (!trimmed) return true;
+	return /^ephemeral_/i.test(trimmed) || trimmed.includes(":side:");
+}
+
+/**
  * Lightweight zero-dependency synchronous lockfile helper for multi-process
  * read-merge-write persistence (`sessions.json`, `router-state.json`).
  * Always unlinks the lockfile in `finally` when acquired and never hangs
@@ -277,6 +289,9 @@ export class SessionStore {
 			const merged = new Map<string, SessionBindingRecord>();
 
 			for (const [id, diskRec] of diskRecords.entries()) {
+				if (isTransientSessionId(id)) {
+					continue;
+				}
 				const deletedAt = this.#deleted.get(id);
 				if (deletedAt !== undefined && diskRec.updatedAtMs <= deletedAt) {
 					continue;
@@ -285,6 +300,9 @@ export class SessionStore {
 			}
 
 			for (const [id, localRec] of this.#records.entries()) {
+				if (isTransientSessionId(id)) {
+					continue;
+				}
 				const existing = merged.get(id);
 				if (!existing || localRec.updatedAtMs >= existing.updatedAtMs) {
 					merged.set(id, cloneRecord(localRec));

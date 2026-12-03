@@ -965,4 +965,40 @@ describe("AccountRouter", () => {
 		// No leftover .lock files
 		expect(fs.readdirSync(rootDir).filter(f => f.endsWith(".lock"))).toEqual([]);
 	});
+
+	test("saveState omits non-explicit sticky pins for ephemeral and :side: sessions while keeping main pins", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		await router.selectProfile({
+			sessionId: "main-sess-1",
+			cwd: "/workspace",
+			modelId: "gemini-4-neon-teste",
+			modelFamily: "gemini",
+		});
+		await router.selectProfile({
+			sessionId: "main-sess-1:side:15e5795434b2ec45",
+			cwd: "/workspace",
+			modelId: "gemini-4-neon-teste",
+			modelFamily: "gemini",
+		});
+		await router.selectProfile({
+			sessionId: "ephemeral_deadbeef",
+			cwd: "/workspace",
+			modelId: "gemini-4-neon-teste",
+			modelFamily: "gemini",
+		});
+
+		// In-memory sticky pin still works for multi-turn :side:conversation: within the same process
+		expect(router.getSessionPin("main-sess-1:side:15e5795434b2ec45")?.profileId).toBe("default");
+
+		router.saveState();
+
+		const persisted = JSON.parse(fs.readFileSync(router.statePath, "utf8")) as {
+			sessionPins: Array<{ sessionId: string }>;
+		};
+		expect(persisted.sessionPins.map(p => p.sessionId)).toEqual(["main-sess-1"]);
+	});
 });

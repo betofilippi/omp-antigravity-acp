@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fnv1aHex, hashProfilePin, redactSecrets } from "./compliance.ts";
 import type { ProfileStore } from "./profiles.ts";
-import { withSyncFileLock } from "./session-store.ts";
+import { isTransientSessionId, withSyncFileLock } from "./session-store.ts";
 import type {
 	AccountProfile,
 	BridgeLogger,
@@ -762,6 +762,9 @@ export class AccountRouter {
 
 			const mergedPins = new Map<string, PersistedSessionPin>();
 			for (const pin of disk.sessionPins) {
+				if (!pin.explicit && isTransientSessionId(pin.sessionId)) {
+					continue;
+				}
 				const unpinnedAt = this.#unpinnedSessions.get(pin.sessionId);
 				if (unpinnedAt !== undefined && pin.lastUsedAtMs <= unpinnedAt) {
 					continue;
@@ -770,6 +773,9 @@ export class AccountRouter {
 			}
 
 			for (const pin of this.#sessionPins.values()) {
+				if (!pin.explicit && isTransientSessionId(pin.sessionId)) {
+					continue;
+				}
 				const existingDisk = mergedPins.get(pin.sessionId);
 				if (!existingDisk || pin.lastUsedAtMs >= existingDisk.lastUsedAtMs) {
 					mergedPins.set(pin.sessionId, {
