@@ -239,4 +239,40 @@ describe("SessionStore", () => {
 		};
 		expect(Object.keys(onDisk.sessions).sort()).toEqual(["main-1", "main-2"]);
 	});
+
+	test("list() merges sibling-process disk writes transparently without requiring reloadSync() or get()", () => {
+		const dir = makeTempDir();
+		let now = 1_765_000_000_000;
+		const clock = { now: () => now };
+
+		const base = {
+			profileId: "default",
+			profileHash: hashProfilePin("antigravity-native", "default"),
+			cwd: "/repo",
+			modelId: "gemini-4-neon",
+			modelSlug: "gemini-4-neon-high",
+		};
+
+		const procA = new SessionStore({ rootDir: dir, clock });
+		const procB = new SessionStore({ rootDir: dir, clock });
+
+		procA.set({ ...base, ompSessionId: "sess-a", agyConversationId: "agy-a", updatedAtMs: now });
+		procA.flushSync();
+		expect(procA.list().map(r => r.ompSessionId)).toEqual(["sess-a"]);
+
+		// Sibling procB writes a newer session to disk.
+		now += 5_000;
+		procB.set({ ...base, ompSessionId: "sess-b", agyConversationId: "agy-b", updatedAtMs: now });
+		procB.flushSync();
+
+		// procA.list() immediately observes sess-b from disk (newest first) without calling reloadSync() or get().
+		expect(procA.list().map(r => r.ompSessionId)).toEqual(["sess-b", "sess-a"]);
+
+		// Canonical ACP v1 modes (`accept-edits`, `auto`) survive persistence and reload cleanly.
+		now += 1_000;
+		procA.set({ ...base, ompSessionId: "sess-mode", agyConversationId: "agy-mode", mode: "accept-edits", updatedAtMs: now });
+		procA.flushSync();
+		const reloaded = new SessionStore({ rootDir: dir, clock });
+		expect(reloaded.get("sess-mode")?.mode).toBe("accept-edits");
+	});
 });

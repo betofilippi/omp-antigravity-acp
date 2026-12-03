@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	MAX_AGY_USER_REQUEST_TEXT_BYTES,
 	MAX_EMBEDDED_CONTEXT_BYTES,
@@ -8,8 +11,10 @@ import {
 	DEVELOPER_REMINDER_NOTICE,
 	OVERSIZED_IMAGE_OMITTED_NOTICE,
 	buildCompliantTurnPrompt,
+	buildResourceLinkBlocks,
+	extractResourceLinkInputsFromText,
 } from "../src/core/context-sync.ts";
-import type { AssistantMessage, OmpContext } from "../src/core/types.ts";
+import type { AssistantMessage, NativeFileOperation, OmpContext } from "../src/core/types.ts";
 
 function makeAssistant(provider: string, text: string, model = "model-a"): AssistantMessage {
 	return {
@@ -521,5 +526,239 @@ describe("buildCompliantTurnPrompt — outbound frame byte ceiling", () => {
 		expect(builtWithImage.blocks.some(b => b.type === "resource")).toBe(true);
 		expect(builtWithImage.blocks.some(b => b.type === "image" && b.data === bigImage)).toBe(true);
 		expect(builtWithImage.byteLength).toBeLessThanOrEqual(MAX_OUTBOUND_FRAME_BYTES);
+	});
+});
+
+describe("buildCompliantTurnPrompt — nativeFileOps delta summary (P0.4)", () => {
+	function makeAgyAssistantWithOps(
+		text: string,
+		nativeFileOps: NativeFileOperation[],
+	): AssistantMessage {
+		const msg = makeAssistant("antigravity-native", text, "gemini-4-neon");
+		if (!text) {
+			msg.content = [];
+		}
+		msg.providerPayload = {
+			profileId: "default",
+			profileHash: "hash-1",
+			billingClass: "subscription",
+			modelSlug: "gemini-4-neon-high",
+			nativeFileOps,
+		};
+		return msg;
+	}
+
+	test("preserves created/edited/deleted nativeFileOps in recovery & cross-provider deltas while ignoring read-only ops", () => {
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "Refactor auth and clean up legacy shim" },
+					makeAgyAssistantWithOps("Completed auth refactor.", [
+						{ kind: "read", path: "README.md" },
+						{ kind: "write", path: "src/auth/new-client.ts" },
+						{ kind: "edit", path: "src/auth/index.ts" },
+						{ kind: "edit", path: "src/auth/index.ts" },
+						{ kind: "edit", path: "src/app.ts" },
+						{ kind: "delete", path: "src/auth/legacy-shim.ts" },
+						{ kind: "other", path: "tmp/scratch.txt" },
+					]),
+					{ role: "user", content: "Now add unit tests after overflow" },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		expect(built.blocks.length).toBe(2);
+		const deltaBlock = built.blocks[0];
+		expect(deltaBlock?.type).toBe("resource");
+		if (deltaBlock?.type === "resource") {
+			expect(deltaBlock.resource.text).toContain("Completed auth refactor.");
+			expect(deltaBlock.resource.text).toContain(
+				"[native file ops: created/written: src/auth/new-client.ts; edited: src/auth/index.ts, src/app.ts; deleted: src/auth/legacy-shim.ts]",
+			);
+			expect(deltaBlock.resource.text).not.toContain("README.md");
+			expect(deltaBlock.resource.text).not.toContain("tmp/scratch.txt");
+		}
+	});
+
+	test("preserves nativeFileOps even when an assistant turn emitted no text block, and caps huge file lists", () => {
+		const manyOps: NativeFileOperation[] = Array.from({ length: 55 }, (_, i) => ({
+			kind: "edit",
+			path: `src/file_${i}.ts`,
+		}));
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "Apply codemod" },
+					makeAgyAssistantWithOps("", manyOps),
+					{ role: "user", content: "Verify results" },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+		});
+
+		const deltaBlock = built.blocks[0];
+		expect(deltaBlock?.type).toBe("resource");
+		if (deltaBlock?.type === "resource") {
+			expect(deltaBlock.resource.text).toContain("src/file_0.ts");
+			expect(deltaBlock.resource.text).toContain("src/file_49.ts");
+			expect(deltaBlock.resource.text).not.toContain("src/file_50.ts");
+			expect(deltaBlock.resource.text).toContain("+5 more");
+		}
+	});
+
+	test("keeps pure-Antigravity resumed sessions byte-stable even when prior turns recorded nativeFileOps", () => {
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [
+					{ role: "user", content: "Edit file" },
+					makeAgyAssistantWithOps("Done.", [{ kind: "edit", path: "src/app.ts" }]),
+					{ role: "user", content: "Next step" },
+				],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: true,
+		});
+
+		expect(built.blocks).toEqual([{ type: "text", text: "Next step" }]);
+	});
+});
+
+describe("buildResourceLinkBlocks & compliant resource_link integration (P1.7)", () => {
+	test("builds deduplicated resource_link blocks for web URLs, file URIs, line ranges, and relative paths while rejecting unsafe schemes", () => {
+		const links = buildResourceLinkBlocks(
+			[
+				"https://example.com/docs/api_(v2).",
+				"https://example.com/docs/api_(v2)",
+				"https://user:secret@example.com/private",
+				"xd://docs",
+				"javascript:alert(1)",
+				"data:text/plain;base64,SGVsbG8=",
+				"ftp://files.example.com/archive.zip",
+				"/var/log/app.log:10-45",
+				"file:///var/log/app.log#L10-L45",
+				"README.md:12-30",
+				{ uriOrPath: "src/core/engine.ts", startLine: 100, endLine: 150, name: "engine-core" },
+			],
+			{ cwd: "/workspace/project" },
+		);
+
+		expect(links).toEqual([
+			{
+				type: "resource_link",
+				uri: "https://example.com/docs/api_(v2)",
+				name: "example.com/docs/api_(v2)",
+			},
+			{
+				type: "resource_link",
+				uri: "file:///var/log/app.log#L10-L45",
+				name: "app.log:10-45",
+				mimeType: "text/plain",
+			},
+			{
+				type: "resource_link",
+				uri: "file:///workspace/project/README.md#L12-L30",
+				name: "README.md:12-30",
+				mimeType: "text/markdown",
+			},
+			{
+				type: "resource_link",
+				uri: "file:///workspace/project/src/core/engine.ts#L100-L150",
+				name: "engine-core",
+				mimeType: "text/typescript",
+			},
+		]);
+	});
+
+	test("extracts web URLs and existing local files (including 0-byte & large files) without altering user text or exceeding caps", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agy-reslink-"));
+		try {
+			const largeLogPath = path.join(tmpDir, "huge-trace.log");
+			const zeroBytePath = path.join(tmpDir, "empty.txt");
+			fs.writeFileSync(largeLogPath, "Z".repeat(220 * 1024), "utf8");
+			fs.writeFileSync(zeroBytePath, "", "utf8");
+
+			const promptText =
+				`Compare https://spec.example.org/acp/v1 against @huge-trace.log:1-80 and ${zeroBytePath} (ignore /nonexistent/file.ts and xd://docs).`;
+
+			const extracted = extractResourceLinkInputsFromText(promptText, { cwd: tmpDir });
+			expect(extracted.map(item => item.uriOrPath)).toEqual([
+				"https://spec.example.org/acp/v1",
+				`file://${largeLogPath}#L1-L80`,
+				`file://${zeroBytePath}`,
+			]);
+
+			const context: OmpContext = {
+				messages: [{ role: "user", content: promptText }],
+			};
+			Object.defineProperty(context, "systemPrompt", {
+				enumerable: true,
+				get(): string {
+					throw new Error("Compliance violation: systemPrompt must NEVER be read!");
+				},
+			});
+
+			const built = buildCompliantTurnPrompt({
+				context,
+				providerId: "antigravity-native",
+				isResumedSession: false,
+				cwd: tmpDir,
+				autoExtractResourceLinks: true,
+			});
+
+			expect(built.truncated).toBe(false);
+			expect(built.byteLength).toBeLessThan(2_048);
+			expect(built.blocks.filter(b => b.type === "resource_link").length).toBe(3);
+			// Verbatim user prompt MUST survive completely untouched at the end.
+			expect(built.blocks[built.blocks.length - 1]).toEqual({
+				type: "text",
+				text: promptText,
+			});
+
+			// minAutoLinkFileBytes filters small files while retaining large local files and web URLs.
+			const largeOnly = buildCompliantTurnPrompt({
+				context: { messages: [{ role: "user", content: promptText }] },
+				providerId: "antigravity-native",
+				isResumedSession: false,
+				cwd: tmpDir,
+				autoExtractResourceLinks: true,
+				minAutoLinkFileBytes: 64 * 1024,
+			});
+			const largeOnlyLinks = largeOnly.blocks.filter(b => b.type === "resource_link");
+			expect(largeOnlyLinks.map(b => (b.type === "resource_link" ? b.uri : ""))).toEqual([
+				"https://spec.example.org/acp/v1",
+				`file://${largeLogPath}#L1-L80`,
+			]);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("drops trailing resource_link blocks before trimming verbatim user text when tight frame/text caps apply", () => {
+		const manyUrls = Array.from(
+			{ length: 12 },
+			(_, i) => `https://docs.example.com/section/${i}/${"segment-".repeat(8)}`,
+		);
+		const userPrompt = "Keep my verbatim user prompt completely intact.";
+
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [{ role: "user", content: userPrompt }],
+			},
+			providerId: "antigravity-native",
+			isResumedSession: false,
+			resourceLinks: manyUrls,
+			maxFrameBytes: 1_024,
+		});
+
+		expect(built.truncated).toBe(true);
+		expect(built.byteLength).toBeLessThanOrEqual(1_024);
+		expect(built.blocks.filter(b => b.type === "resource_link").length).toBeLessThan(12);
+		expect(built.blocks[built.blocks.length - 1]).toEqual({
+			type: "text",
+			text: userPrompt,
+		});
 	});
 });

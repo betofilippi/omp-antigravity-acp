@@ -152,6 +152,7 @@ export class AccountRouter {
 	readonly #softReserveActive = new Set<string>();
 	readonly #clearedAuthCooldowns = new Map<string, number>();
 	readonly #unpinnedSessions = new Map<string, number>();
+	#lastDiskSig: string | undefined;
 
 	constructor(options: AccountRouterOptions) {
 		this.#profileStore = options.profileStore;
@@ -212,6 +213,7 @@ export class AccountRouter {
 	}
 
 	getSessionPin(sessionId: string): SessionPinRecord | undefined {
+		this.#mergeDiskChangesIfModified();
 		const record = this.#sessionPins.get(sessionId);
 		return record ? { ...record } : undefined;
 	}
@@ -247,6 +249,7 @@ export class AccountRouter {
 	// ========================================================================
 
 	async selectProfile(request: RouteRequest): Promise<RouteOutcome> {
+		this.#mergeDiskChangesIfModified();
 		const config = this.#profileStore.load();
 		const profileMap = new Map<string, AccountProfile>();
 		for (const profile of config.profiles) {
@@ -564,12 +567,41 @@ export class AccountRouter {
 				halfOpenProbeInFlight: false,
 			};
 			this.#cooldowns.set(key, entry);
+			this.#releaseHalfOpenProbe(profileId, modelFamily, modelId);
 			return { ...entry };
 		}
 
 		// Non-cooldown errors (aborted/transport/protocol): release any in-flight half-open probe.
 		this.#releaseHalfOpenProbe(profileId, modelFamily, modelId);
 		return undefined;
+	}
+
+	/**
+	 * Explicitly release an in-flight `half_open` probe lock (e.g. when a capability
+	 * turn aborts or times out before `recordSuccess` / `recordError` runs).
+	 */
+	releaseHalfOpenProbe(profileId: string, family?: ModelFamily, modelId?: string): void {
+		if (family !== undefined) {
+			this.#releaseHalfOpenProbe(profileId, family, modelId);
+			return;
+		}
+		const nowMs = this.#clock.now();
+		if (modelId !== undefined) {
+			const entry = this.#cooldowns.get(cooldownKey(profileId, `model:${modelId}`));
+			if (entry && entry.state === "half_open" && entry.halfOpenProbeInFlight) {
+				entry.halfOpenProbeInFlight = false;
+				entry.halfOpenProbeStartedAtMs = undefined;
+				entry.updatedAtMs = nowMs;
+			}
+			return;
+		}
+		for (const entry of this.#cooldowns.values()) {
+			if (entry.profileId === profileId && entry.state === "half_open" && entry.halfOpenProbeInFlight) {
+				entry.halfOpenProbeInFlight = false;
+				entry.halfOpenProbeStartedAtMs = undefined;
+				entry.updatedAtMs = nowMs;
+			}
+		}
 	}
 
 	/**
@@ -623,6 +655,7 @@ export class AccountRouter {
 	}
 
 	getCooldowns(profileId?: string): TrackedCooldownEntry[] {
+		this.#mergeDiskChangesIfModified();
 		this.#advanceExpiredCooldowns(this.#clock.now());
 		const out: TrackedCooldownEntry[] = [];
 		for (const entry of this.#cooldowns.values()) {
@@ -681,6 +714,7 @@ export class AccountRouter {
 	}
 
 	inspectEffectiveRule(request: RouteRequest): EffectiveRuleInspection {
+		this.#mergeDiskChangesIfModified();
 		const config = this.#profileStore.load();
 		const existingPin = request.sessionId ? this.#sessionPins.get(request.sessionId) : undefined;
 		const explicitPinProfileId =
@@ -817,15 +851,47 @@ export class AccountRouter {
 				throw err;
 			}
 
+			this.#applyDiskState(disk, true);
 			this.#clearedAuthCooldowns.clear();
 			this.#unpinnedSessions.clear();
+			this.#lastDiskSig = this.#statDiskSig();
 		});
 	}
 
 	loadState(): void {
 		const disk = this.#readStateFileFromDisk();
+		this.#lastDiskSig = disk.sig;
+		this.#applyDiskState(disk, false);
+	}
 
+	#statDiskSig(): string | undefined {
+		try {
+			const st = fs.statSync(this.#statePath);
+			return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#mergeDiskChangesIfModified(): void {
+		const sig = this.#statDiskSig();
+		if (!sig || sig === this.#lastDiskSig) return;
+		const disk = this.#readStateFileFromDisk();
+		this.#lastDiskSig = disk.sig ?? sig;
+		this.#applyDiskState(disk, true);
+	}
+
+	#applyDiskState(
+		disk: { cooldowns: CooldownEntry[]; sessionPins: PersistedSessionPin[] },
+		respectTombstones: boolean,
+	): void {
 		for (const entry of disk.cooldowns) {
+			if (respectTombstones && entry.scope === "auth") {
+				const clearedAt = this.#clearedAuthCooldowns.get(entry.profileId);
+				if (clearedAt !== undefined && entry.updatedAtMs <= clearedAt) {
+					continue;
+				}
+			}
 			const key = cooldownKey(entry.profileId, entry.scope);
 			this.#mergeCooldownLongestWins(key, { ...entry, halfOpenProbeInFlight: false });
 		}
@@ -837,12 +903,23 @@ export class AccountRouter {
 			}
 
 			for (const pin of disk.sessionPins) {
+				if (respectTombstones) {
+					const unpinnedAt = this.#unpinnedSessions.get(pin.sessionId);
+					if (unpinnedAt !== undefined && pin.lastUsedAtMs <= unpinnedAt) {
+						continue;
+					}
+				}
 				const profileId = hashToProfileId.get(pin.profileHash);
 				if (!profileId) continue;
 
 				const existing = this.#sessionPins.get(pin.sessionId);
-				if (existing && existing.lastUsedAtMs > pin.lastUsedAtMs) {
-					continue;
+				if (existing) {
+					if (existing.lastUsedAtMs > pin.lastUsedAtMs) {
+						continue;
+					}
+					if (existing.lastUsedAtMs === pin.lastUsedAtMs && existing.explicit && !pin.explicit) {
+						continue;
+					}
 				}
 				this.#unpinnedSessions.delete(pin.sessionId);
 				this.#sessionPins.set(pin.sessionId, {
@@ -857,9 +934,10 @@ export class AccountRouter {
 		}
 	}
 
-	#readStateFileFromDisk(): { cooldowns: CooldownEntry[]; sessionPins: PersistedSessionPin[] } {
-		if (!fs.existsSync(this.#statePath)) {
-			return { cooldowns: [], sessionPins: [] };
+	#readStateFileFromDisk(): { cooldowns: CooldownEntry[]; sessionPins: PersistedSessionPin[]; sig?: string } {
+		const sig = this.#statDiskSig();
+		if (!sig) {
+			return { cooldowns: [], sessionPins: [], sig: undefined };
 		}
 
 		let parsed: unknown;
@@ -870,11 +948,11 @@ export class AccountRouter {
 				statePath: this.#statePath,
 				error: err instanceof Error ? err.message : String(err),
 			});
-			return { cooldowns: [], sessionPins: [] };
+			return { cooldowns: [], sessionPins: [], sig };
 		}
 
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			return { cooldowns: [], sessionPins: [] };
+			return { cooldowns: [], sessionPins: [], sig };
 		}
 		const state = parsed as Partial<PersistedRouterState>;
 		const cooldowns: CooldownEntry[] = [];
@@ -930,7 +1008,7 @@ export class AccountRouter {
 			}
 		}
 
-		return { cooldowns, sessionPins };
+		return { cooldowns, sessionPins, sig };
 	}
 
 	// ========================================================================
@@ -1379,6 +1457,21 @@ export class AccountRouter {
 				consecutiveErrors: Math.max(existing.consecutiveErrors, incoming.consecutiveErrors),
 				reason,
 				updatedAtMs: Math.max(existing.updatedAtMs, incoming.updatedAtMs),
+				halfOpenProbeInFlight: false,
+			});
+			return;
+		}
+
+		if (existing.state === "healthy" && existing.updatedAtMs > incoming.updatedAtMs) {
+			return;
+		}
+		if (incoming.state === "healthy" && incoming.updatedAtMs > existing.updatedAtMs) {
+			this.#cooldowns.set(key, {
+				profileId: existing.profileId,
+				scope: existing.scope,
+				state: "healthy",
+				consecutiveErrors: 0,
+				updatedAtMs: incoming.updatedAtMs,
 				halfOpenProbeInFlight: false,
 			});
 			return;

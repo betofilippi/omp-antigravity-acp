@@ -32,7 +32,10 @@ import { ProfileStore } from "../src/core/profiles.ts";
 import { SessionStore } from "../src/core/session-store.ts";
 import type {
 	AccountProfile,
+	AcpAvailableCommand,
 	AcpConfigOption,
+	AcpElicitationRequest,
+	AcpElicitationResponse,
 	AcpMcpServerHttp,
 	AcpMcpServerSpec,
 	AcpPermissionRequest,
@@ -40,11 +43,15 @@ import type {
 	AcpPromptResult,
 	AcpSessionInfo,
 	AcpSessionUpdate,
+	AgyApprovalMode,
 	AssistantMessageEvent,
 	Clock,
 	OmpContext,
+	OmpLiveSteering,
+	OmpLiveSteeringClaim,
 	OmpModel,
 	ProfilesConfigFile,
+	UserMessage,
 } from "../src/core/types.ts";
 
 const TEST_MODEL: OmpModel = {
@@ -97,7 +104,14 @@ interface FakePromptContext {
 	params: AcpSessionPromptParams;
 	mcpServers: AcpMcpServerSpec[];
 	emitUpdate: (update: AcpSessionUpdate) => void;
-	requestPermission: (req: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
+	requestPermission: (
+		req: AcpPermissionRequest,
+		options?: { signal?: AbortSignal },
+	) => Promise<AcpPermissionResponse>;
+	requestElicitation: (
+		req: AcpElicitationRequest,
+		options?: { signal?: AbortSignal },
+	) => Promise<AcpElicitationResponse>;
 }
 
 class FakeAcpClient implements EngineAcpClient {
@@ -107,6 +121,7 @@ class FakeAcpClient implements EngineAcpClient {
 	readonly sessionMcpServers = new Map<string, AcpMcpServerSpec[]>();
 	readonly authenticateCalls: string[] = [];
 	readonly cancelCalls: string[] = [];
+	readonly closeCalls: string[] = [];
 	readonly resumeCalls: AcpSessionResumeParams[] = [];
 	readonly loadCalls: AcpSessionLoadParams[] = [];
 	readonly newCalls: AcpSessionNewParams[] = [];
@@ -118,6 +133,7 @@ class FakeAcpClient implements EngineAcpClient {
 	onSessionResume?: (params: AcpSessionResumeParams) => Promise<AcpSessionInfo>;
 	onSessionLoad?: (params: AcpSessionLoadParams) => Promise<AcpSessionInfo>;
 	onSessionCancel?: (sessionId: string) => Promise<void>;
+	onSessionClose?: (sessionId: string) => Promise<void>;
 	onSessionPrompt: (ctx: FakePromptContext) => Promise<AcpPromptResult>;
 
 	constructor(
@@ -135,7 +151,9 @@ class FakeAcpClient implements EngineAcpClient {
 	async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionInfo> {
 		this.newCalls.push(params);
 		if (this.onSessionNew) {
-			return this.onSessionNew(params);
+			const info = await this.onSessionNew(params);
+			this.sessionMcpServers.set(info.sessionId, params.mcpServers ?? []);
+			return info;
 		}
 		const sessionId = `${this.profileId}-agy-${this.#nextSessionSeq++}`;
 		this.sessionMcpServers.set(sessionId, params.mcpServers ?? []);
@@ -146,7 +164,7 @@ class FakeAcpClient implements EngineAcpClient {
 					id: "model",
 					category: "model",
 					currentValue: "gemini-4-neon",
-					options: [{ value: "gemini-4-neon" }, { value: "gemini-4-neon-high" }],
+					options: [{ value: "gemini-4-neon" }, { value: "gemini-4-hydrogen" }],
 				},
 				{
 					id: "thought_level",
@@ -157,7 +175,7 @@ class FakeAcpClient implements EngineAcpClient {
 			],
 			modes: {
 				currentModeId: "default",
-				availableModes: [{ id: "default" }, { id: "auto_edit" }, { id: "yolo" }, { id: "plan" }],
+				availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "auto" }, { id: "plan" }],
 			},
 		};
 	}
@@ -175,7 +193,7 @@ class FakeAcpClient implements EngineAcpClient {
 					id: "model",
 					category: "model",
 					currentValue: "gemini-4-neon",
-					options: [{ value: "gemini-4-neon" }, { value: "gemini-4-neon-high" }],
+					options: [{ value: "gemini-4-neon" }, { value: "gemini-4-hydrogen" }],
 				},
 				{
 					id: "thought_level",
@@ -186,7 +204,7 @@ class FakeAcpClient implements EngineAcpClient {
 			],
 			modes: {
 				currentModeId: "default",
-				availableModes: [{ id: "default" }, { id: "auto_edit" }, { id: "yolo" }, { id: "plan" }],
+				availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "auto" }, { id: "plan" }],
 			},
 		};
 	}
@@ -215,7 +233,7 @@ class FakeAcpClient implements EngineAcpClient {
 			],
 			modes: {
 				currentModeId: "default",
-				availableModes: [{ id: "default" }, { id: "auto_edit" }, { id: "plan" }],
+				availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }],
 			},
 		};
 	}
@@ -231,10 +249,21 @@ class FakeAcpClient implements EngineAcpClient {
 		const emitUpdate = (update: AcpSessionUpdate): void => {
 			this.sessionHandlers.get(params.sessionId)?.onSessionUpdate?.(update);
 		};
-		const requestPermission = async (req: AcpPermissionRequest): Promise<AcpPermissionResponse> => {
+		const requestPermission = async (
+			req: AcpPermissionRequest,
+			options?: { signal?: AbortSignal },
+		): Promise<AcpPermissionResponse> => {
 			const handler = this.sessionHandlers.get(params.sessionId)?.onPermissionRequest;
 			if (!handler) return { outcome: { outcome: "cancelled" } };
-			return handler(req);
+			return handler(req, options);
+		};
+		const requestElicitation = async (
+			req: AcpElicitationRequest,
+			options?: { signal?: AbortSignal },
+		): Promise<AcpElicitationResponse> => {
+			const handler = this.sessionHandlers.get(params.sessionId)?.onElicitationRequest;
+			if (!handler) return { action: "decline" };
+			return handler(req, options);
 		};
 		return this.onSessionPrompt({
 			profileId: this.profileId,
@@ -242,6 +271,7 @@ class FakeAcpClient implements EngineAcpClient {
 			mcpServers: this.sessionMcpServers.get(params.sessionId) ?? [],
 			emitUpdate,
 			requestPermission,
+			requestElicitation,
 		});
 	}
 
@@ -252,7 +282,12 @@ class FakeAcpClient implements EngineAcpClient {
 		}
 	}
 
-	async sessionClose(_sessionId: string): Promise<void> {}
+	async sessionClose(sessionId: string): Promise<void> {
+		this.closeCalls.push(sessionId);
+		if (this.onSessionClose) {
+			return this.onSessionClose(sessionId);
+		}
+	}
 
 	async close(): Promise<void> {
 		this.alive = false;
@@ -264,12 +299,24 @@ class FakeHostPool implements EngineHostPool {
 	readonly acquireCalls: AcpHostAcquireParams[] = [];
 	readonly appliedConfigs: Array<{ profileId: string; sessionId: string; desired: DesiredSessionConfig }> = [];
 	readonly shutdownAllCalls: Array<number | undefined> = [];
+	readonly bufferedCommands = new Map<string, AcpAvailableCommand[]>();
+	readonly bufferedSessionInfo = new Map<string, { title?: string; updatedAt?: string }>();
 	activeLeases = 0;
 
 	readonly #onPrompt: (ctx: FakePromptContext) => Promise<AcpPromptResult>;
 
 	constructor(onPrompt: (ctx: FakePromptContext) => Promise<AcpPromptResult>) {
 		this.#onPrompt = onPrompt;
+	}
+
+	getAvailableCommands(agySessionId: string): AcpAvailableCommand[] {
+		const cmds = this.bufferedCommands.get(agySessionId);
+		return cmds ? cmds.map(c => ({ ...c })) : [];
+	}
+
+	getSessionInfo(agySessionId: string): { title?: string; updatedAt?: string } | undefined {
+		const info = this.bufferedSessionInfo.get(agySessionId);
+		return info ? { ...info } : undefined;
 	}
 
 	getOrCreateClient(profileId: string): FakeAcpClient {
@@ -350,9 +397,27 @@ function createHarness(options?: {
 	inactivityTimeoutMin?: number;
 	onPermissionRequest?: (
 		req: AcpPermissionRequest,
-		ctx: { sessionId: string; profileId: string; approvalMode?: "default" | "auto_edit" | "yolo" },
+		ctx: { sessionId: string; profileId: string; approvalMode?: AgyApprovalMode },
+		reqOptions?: { signal?: AbortSignal },
 	) => Promise<AcpPermissionResponse>;
+	onElicitationRequest?: (
+		req: AcpElicitationRequest,
+		ctx: { sessionId: string; profileId: string },
+		reqOptions?: { signal?: AbortSignal },
+	) => Promise<AcpElicitationResponse>;
 	onNotice?: (level: "info" | "warning" | "error", message: string, meta?: Record<string, unknown>) => void;
+	onSessionTitle?: (info: { sessionId: string; agySessionId: string; title: string }) => void;
+	onPlanUpdate?: (info: {
+		sessionId: string;
+		agySessionId: string;
+		entries: Array<{ content: string; status: string; priority?: string }>;
+	}) => void;
+	onWorkingStatus?: (info: { sessionId: string; text: string | undefined }) => void;
+	onAvailableCommands?: (info: {
+		sessionId: string;
+		agySessionId: string;
+		commands: AcpAvailableCommand[];
+	}) => void;
 	mcpBridgeFactory?: (options: McpBridgeOptions) => EngineMcpBridge;
 }) {
 	const rootDir = options?.rootDir ?? makeTempDir();
@@ -389,7 +454,12 @@ function createHarness(options?: {
 		silenceWarningMs: options?.silenceWarningMs ?? 600_000,
 		inactivityTimeoutMin: options?.inactivityTimeoutMin ?? 0,
 		onPermissionRequest: options?.onPermissionRequest,
+		onElicitationRequest: options?.onElicitationRequest,
 		onNotice: options?.onNotice,
+		onSessionTitle: options?.onSessionTitle,
+		onPlanUpdate: options?.onPlanUpdate,
+		onWorkingStatus: options?.onWorkingStatus,
+		onAvailableCommands: options?.onAvailableCommands,
 		mcpBridgeFactory: options?.mcpBridgeFactory,
 	});
 
@@ -555,10 +625,18 @@ describe("AntigravityEngine", () => {
 		expect(finalMsg.usage.reasoningTokens).toBe(320);
 		expect(finalMsg.usage.cost.total).toBe(0);
 		expect(finalMsg.providerPayload?.conversationId).toBe("default-agy-1");
+		expect(finalMsg.providerPayload?.mode).toBe("accept-edits");
 		expect(finalMsg.providerPayload?.nativeFileOps).toEqual([{ kind: "edit", path: "src/index.ts" }]);
+		const thinkingBlock = finalMsg.content.find(b => b.type === "thinking");
+		expect(thinkingBlock?.type).toBe("thinking");
+		if (thinkingBlock?.type === "thinking") {
+			expect(thinkingBlock.thinking).toContain("• edit_file (src/index.ts:10)");
+			expect(thinkingBlock.thinking).toContain("✓ edit_file (src/index.ts:10)");
+		}
 		expect(events.map(e => e.type)).toEqual([
 			"start",
 			"thinking_start",
+			"thinking_delta",
 			"thinking_delta",
 			"thinking_delta",
 			"thinking_end",
@@ -1986,6 +2064,1124 @@ describe("AntigravityEngine", () => {
 			sessionPins: Array<{ sessionId: string }>;
 		};
 		expect(routerJson.sessionPins.map(p => p.sessionId)).toEqual([mainId]);
+
+		await harness.engine.shutdown();
+	});
+
+	test("P0.1 mode normalization (auto_edit/yolo -> accept-edits/auto) + runtime session accessors & bounded closeSession()", async () => {
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "available_commands_update",
+					sessionId: ctx.params.sessionId,
+					commands: [
+						{ name: "plan", description: "Enter planning mode" },
+						{ name: "grill-me", description: "Interactive plan interview", input: { hint: "topic" } },
+					],
+				});
+				ctx.emitUpdate({
+					kind: "current_mode_update",
+					sessionId: ctx.params.sessionId,
+					currentModeId: "plan",
+				});
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "Ready.",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		// Legacy `yolo` normalizes to canonical `"auto"`, then live `current_mode_update` switches to `"plan"`.
+		const res = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [{ role: "user", content: "Inspect status" }],
+					tools: [{ name: "custom_status_ext", description: "additive tool" }],
+				},
+				{ sessionId: "mode-api-sess", cwd: "/repo", sessionMode: "yolo" },
+			)
+			.result();
+
+		expect(res.stopReason).toBe("stop");
+		expect(harness.hostPool.appliedConfigs[0]?.desired.mode).toBe("auto");
+		expect(harness.engine.getActiveConversationId("mode-api-sess")).toBe("default-agy-1");
+		expect(harness.engine.getActiveMode("mode-api-sess")).toBe("plan");
+		expect(harness.engine.getAvailableCommands("mode-api-sess").map(c => c.name)).toEqual(["plan", "grill-me"]);
+		expect(harness.engine.getAvailableCommands().map(c => c.name)).toEqual(["plan", "grill-me"]);
+
+		// closeSession bounds a hung sessionClose RPC, removes live session, and clears runtime accessors.
+		const client = harness.hostPool.getOrCreateClient("default");
+		client.onSessionClose = async () => new Promise<void>(() => {});
+		const startMs = Date.now();
+		await harness.engine.closeSession("mode-api-sess", 40);
+		const elapsedMs = Date.now() - startMs;
+
+		expect(elapsedMs).toBeLessThan(300);
+		expect(client.closeCalls).toEqual(["default-agy-1"]);
+		expect(harness.engine.getActiveConversationId("mode-api-sess")).toBeUndefined();
+		expect(harness.engine.getActiveMode("mode-api-sess")).toBeUndefined();
+		expect(harness.engine.getAvailableCommands("mode-api-sess")).toEqual([]);
+		await harness.engine.shutdown();
+	});
+
+	test("P0.2/P0.3 calls sessionClose on ephemeral turns, finished subagents, invalidated cache entries, and bounded shutdown()", async () => {
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "ok",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+		const client = harness.hostPool.getOrCreateClient("default");
+
+		// 1. Ephemeral turn closes ACP session immediately upon settling.
+		await harness.engine
+			.streamSimple(TEST_MODEL, { messages: [{ role: "user", content: "ephemeral" }] }, { cwd: "/repo" })
+			.result();
+		expect(client.closeCalls).toEqual(["default-agy-1"]);
+
+		// 2. Subagent turn (taskDepth > 0) evicts from #liveSessions and closes ACP session on completion.
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "subagent job" }] },
+				{ sessionId: "sub-cleanup-1", cwd: "/repo", taskDepth: 1 },
+			)
+			.result();
+		expect(harness.engine.getActiveConversationId("sub-cleanup-1")).toBeUndefined();
+		expect(client.closeCalls).toEqual(["default-agy-1", "default-agy-2"]);
+
+		// 3. Persistent named session stays warm while idle, then shutdown() calls sessionClose within 200ms budget even if hung!
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "named warm" }] },
+				{ sessionId: "warm-shutdown-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(harness.engine.getActiveConversationId("warm-shutdown-sess")).toBe("default-agy-3");
+		expect(client.closeCalls).toEqual(["default-agy-1", "default-agy-2"]);
+
+		client.onSessionClose = async () => new Promise<void>(() => {});
+		const startMs = Date.now();
+		await harness.engine.shutdown();
+		const elapsedMs = Date.now() - startMs;
+
+		expect(client.closeCalls).toEqual(["default-agy-1", "default-agy-2", "default-agy-3"]);
+		expect(elapsedMs).toBeLessThan(900);
+	});
+
+	test("P0.3 #liveSessions normalizes cwd with path.resolve and invalidates+closes when mcpServers or extraDirectories change", async () => {
+		let bridgeSeq = 0;
+		const harness = createHarness({
+			mcpBridgeFactory: () => {
+				const port = 14_000 + ++bridgeSeq;
+				return {
+					start: async () => {},
+					stop: async () => {},
+					setTools: () => {},
+					getAcpServerSpec: () => ({
+						type: "http",
+						name: "omp-additive-tools",
+						url: `http://127.0.0.1:${port}/mcp`,
+					}),
+					resolveToolResult: () => true,
+					cancelAllPending: () => {},
+				};
+			},
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: `mcp=${ctx.mcpServers.length}`,
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+		const client = harness.hostPool.getOrCreateClient("default");
+
+		// Turn 1: opens session with cwd "/repo/app/" (normalizes to "/repo/app"), no MCP servers.
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "turn 1" }] },
+				{ sessionId: "cache-sess", cwd: "/repo/app/" },
+			)
+			.result();
+		expect(client.newCalls.length).toBe(1);
+		expect(client.newCalls[0]?.cwd).toBe("/repo/app");
+
+		// Turn 2: equivalent path "/repo/./app" hits warm cache (zero reopen, zero sessionClose!).
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "turn 2" }] },
+				{ sessionId: "cache-sess", cwd: "/repo/./app" },
+			)
+			.result();
+		expect(client.newCalls.length).toBe(1);
+		expect(client.resumeCalls.length).toBe(0);
+		expect(client.closeCalls.length).toBe(0);
+
+		// Turn 3: adding an additive MCP tool changes mcpServers presence -> closes old live handle and reopens with MCP!
+		const turn3Res = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [{ role: "user", content: "turn 3" }],
+					tools: [{ name: "custom_cache_tool", description: "additive" }],
+				},
+				{ sessionId: "cache-sess", cwd: "/repo/app" },
+			)
+			.result();
+		expect(turn3Res.content).toEqual([{ type: "text", text: "mcp=1" }]);
+		expect(client.closeCalls).toEqual(["default-agy-1"]);
+		expect(client.resumeCalls.length).toBe(1);
+		expect(client.resumeCalls[0]?.mcpServers?.length).toBe(1);
+
+		// Turn 4: adding extraDirectories invalidates warm cache -> closes old live handle and reopens with additionalDirectories!
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [{ role: "user", content: "turn 4" }],
+					tools: [{ name: "custom_cache_tool", description: "additive" }],
+				},
+				{ sessionId: "cache-sess", cwd: "/repo/app", extraDirectories: ["/repo/shared"] },
+			)
+			.result();
+		expect(client.closeCalls).toEqual(["default-agy-1", "default-agy-1"]);
+		expect(client.resumeCalls.length).toBe(2);
+		expect(client.resumeCalls[1]?.additionalDirectories).toEqual(["/repo/shared"]);
+
+		await harness.engine.shutdown();
+	});
+
+	test("P0.3 cumulative tool_call_update accumulates output & diff chunks and falls back to rawOutput when output is absent", async () => {
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				// Tool 1: incremental output chunks + snapshot dedup + rawOutput ignored because output is present
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-out",
+					title: "run_command",
+					toolKind: "execute",
+					status: "in_progress",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-out",
+					status: "in_progress",
+					output: "line 1",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-out",
+					status: "completed",
+					output: "line 2",
+					rawOutput: { ignoredBecauseOutputPresent: true },
+				});
+
+				// Tool 2: incremental diff chunks across updates
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-diff",
+					title: "edit_file",
+					toolKind: "edit",
+					status: "in_progress",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-diff",
+					status: "in_progress",
+					diff: "--- a/a.ts\n+++ b/a.ts\n+const a = 1;",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-diff",
+					status: "completed",
+					diff: "--- a/b.ts\n+++ b/b.ts\n+const b = 2;",
+				});
+
+				// Tool 3: no output/diff, only rawOutput -> captured cleanly!
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-raw",
+					title: "inspect_status",
+					toolKind: "other",
+					status: "in_progress",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "t-raw",
+					status: "completed",
+					rawOutput: { exitCode: 0, ok: true },
+				});
+
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "All tools complete.",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const msg = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "run tools" }] },
+				{ sessionId: "cum-tool-sess", cwd: "/repo" },
+			)
+			.result();
+
+		const thinkingText = msg.content
+			.filter(b => b.type === "thinking")
+			.map(b => (b.type === "thinking" ? b.thinking : ""))
+			.join("\n");
+
+		expect(thinkingText).toContain("• run_command");
+		expect(thinkingText).toContain("line 1\nline 2");
+		expect(thinkingText).not.toContain("ignoredBecauseOutputPresent");
+		expect(thinkingText).toContain("+const a = 1;");
+		expect(thinkingText).toContain("+const b = 2;");
+		expect(thinkingText).toContain('{"exitCode":0,"ok":true}');
+		await harness.engine.shutdown();
+	});
+
+	test("P0.3 forwards $/cancel_request AbortSignal to onPermissionRequest and onElicitationRequest", async () => {
+		const permCancel = new AbortController();
+		const elicitCancel = new AbortController();
+		let receivedPermSignal: AbortSignal | undefined;
+		let receivedElicitSignal: AbortSignal | undefined;
+
+		const harness = createHarness({
+			onPermissionRequest: async (_req, _ctx, opts) => {
+				receivedPermSignal = opts?.signal;
+				permCancel.abort();
+				return { outcome: { outcome: "cancelled" } };
+			},
+			onElicitationRequest: async (_req, _ctx, opts) => {
+				receivedElicitSignal = opts?.signal;
+				elicitCancel.abort();
+				return { action: "cancel" };
+			},
+			onPrompt: async ctx => {
+				await ctx.requestPermission(
+					{
+						sessionId: ctx.params.sessionId,
+						toolCall: { toolCallId: "p-sig-1", title: "bash" },
+						options: [{ optionId: "allow_once", name: "Allow", kind: "allow_once" }],
+					},
+					{ signal: permCancel.signal },
+				);
+				await ctx.requestElicitation(
+					{
+						sessionId: ctx.params.sessionId,
+						message: "Enter token",
+						mode: "form",
+					},
+					{ signal: elicitCancel.signal },
+				);
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "handled",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const res = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "test cancel signals" }] },
+				{ sessionId: "cancel-sig-sess", cwd: "/repo" },
+			)
+			.result();
+
+		expect(res.stopReason).toBe("stop");
+		expect(receivedPermSignal).toBe(permCancel.signal);
+		expect(receivedPermSignal?.aborted).toBe(true);
+		expect(receivedElicitSignal).toBe(elicitCancel.signal);
+		expect(receivedElicitSignal?.aborted).toBe(true);
+		await harness.engine.shutdown();
+	});
+
+	test("P0.6 forwards ImageContent from OMP ToolResultMessage into MCP tool response and handles MCP notifications/cancelled", async () => {
+		let mcpResultContent: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [];
+		let cancelledToolError = false;
+
+		const harness = createHarness({
+			onPrompt: async ctx => {
+				const httpSpec = ctx.mcpServers.find((s): s is AcpMcpServerHttp => s.type === "http");
+				if (!httpSpec) throw new Error("Missing HTTP MCP spec");
+				const authHeader = httpSpec.headers?.find(h => h.name === "Authorization")?.value ?? "";
+
+				// 1. Call additive tool that returns text + ImageContent
+				const callResp = await fetch(httpSpec.url, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: authHeader,
+						"MCP-Protocol-Version": "2026-07-28",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 10,
+						method: "tools/call",
+						params: { name: "screenshot_tool", arguments: {} },
+					}),
+				});
+				const callJson = (await callResp.json()) as {
+					result: { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> };
+				};
+				mcpResultContent = callJson.result.content;
+
+				// 2. Start a second call and immediately send JSON-RPC notifications/cancelled!
+				const cancelledCallPromise = fetch(httpSpec.url, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: authHeader,
+						"MCP-Protocol-Version": "2026-07-28",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 11,
+						method: "tools/call",
+						params: { name: "screenshot_tool", arguments: { slow: true } },
+					}),
+				});
+				await Bun.sleep(10);
+				await fetch(httpSpec.url, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: authHeader,
+						"MCP-Protocol-Version": "2026-07-28",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						method: "notifications/cancelled",
+						params: { requestId: 11, reason: "user cancelled tool" },
+					}),
+				});
+				const cancelResp = await cancelledCallPromise;
+				const cancelJson = (await cancelResp.json()) as { result: { isError?: boolean } };
+				cancelledToolError = Boolean(cancelJson.result.isError);
+
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "image+cancel ok",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		const baseCtx: OmpContext = {
+			messages: [{ role: "user", content: "capture screenshot" }],
+			tools: [{ name: "screenshot_tool", description: "Returns screenshot image" }],
+		};
+
+		const step1 = await harness.engine
+			.streamSimple(TEST_MODEL, baseCtx, { sessionId: "mcp-img-sess", cwd: "/repo" })
+			.result();
+		expect(step1.stopReason).toBe("toolUse");
+		const tc1 = step1.content.find(b => b.type === "toolCall");
+		if (!tc1 || tc1.type !== "toolCall") throw new Error("Expected first toolCall");
+
+		const step2 = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					...baseCtx,
+					messages: [
+						...baseCtx.messages,
+						step1,
+						{
+							role: "toolResult",
+							toolCallId: tc1.id,
+							toolName: "screenshot_tool",
+							content: [
+								{ type: "text", text: "Captured viewport" },
+								{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+							],
+						},
+					],
+				},
+				{ sessionId: "mcp-img-sess", cwd: "/repo" },
+			)
+			.result();
+
+		// Step 2 parked on call #2 before notifications/cancelled arrived; re-enter with toolResult to drain cleanly.
+		expect(step2.stopReason).toBe("toolUse");
+		const tc2 = step2.content.find(b => b.type === "toolCall");
+		if (!tc2 || tc2.type !== "toolCall") throw new Error("Expected second toolCall");
+
+		await Bun.sleep(25);
+		const step3 = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					...baseCtx,
+					messages: [
+						...baseCtx.messages,
+						step1,
+						step2,
+						{
+							role: "toolResult",
+							toolCallId: tc2.id,
+							toolName: "screenshot_tool",
+							content: [{ type: "text", text: "late result" }],
+						},
+					],
+				},
+				{ sessionId: "mcp-img-sess", cwd: "/repo" },
+			)
+			.result();
+
+		expect(step3.stopReason).toBe("stop");
+		expect(step3.content).toEqual([{ type: "text", text: "image+cancel ok" }]);
+		expect(mcpResultContent).toEqual([
+			{ type: "text", text: "Captured viewport" },
+			{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+		]);
+		expect(cancelledToolError).toBe(true);
+		await harness.engine.shutdown();
+	});
+
+	test("P0.4 honors disableReasoning & minimizeEffort clamping, syncs warm configOptions, and applies metered rate cards only for metered billing", async () => {
+		const meteredConfig: ProfilesConfigFile = {
+			version: 1,
+			defaultProfileId: "api-metered",
+			profiles: [
+				{
+					id: "api-metered",
+					label: "Gemini API Key",
+					kind: "gemini-api-key",
+					authMethod: "gemini-api-key",
+					billingClass: "metered",
+					storage: "isolated",
+					apiKeyEnvVar: "GEMINI_API_KEY",
+					priority: 0,
+					maxInFlight: 4,
+					enabled: true,
+				},
+			],
+			rules: [],
+		};
+
+		const harness = createHarness({
+			profilesConfig: meteredConfig,
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "clamped ok",
+				});
+				return {
+					stopReason: "end_turn",
+					usage: {
+						inputTokens: 1_000_000,
+						outputTokens: 500_000,
+						cachedReadTokens: 0,
+						totalTokens: 1_500_000,
+					},
+				};
+			},
+		});
+
+		const client = harness.hostPool.getOrCreateClient("api-metered");
+		client.onSessionNew = async () => ({
+			sessionId: "metered-agy-1",
+			configOptions: [
+				{
+					id: "model",
+					category: "model",
+					currentValue: "gemini-4-neon",
+					options: [
+						{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+						{ value: "gemini-api://gemini-2.5-flash", name: "Custom Flash" },
+					],
+				},
+				{
+					id: "thought_level",
+					category: "thought_level",
+					currentValue: "high",
+					options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }],
+				},
+			],
+		});
+
+		// 1. disableReasoning clamps xhigh -> low AND warm configOptions sync adds custom model + metered cost > 0!
+		const r1 = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "Generate title" }] },
+				{ sessionId: "clamp-1", cwd: "/repo", reasoning: "xhigh", disableReasoning: true },
+			)
+			.result();
+
+		expect(r1.stopReason).toBe("stop");
+		expect(r1.providerPayload?.effort).toBe("low");
+		expect(harness.hostPool.appliedConfigs[0]?.desired.effort).toBe("low");
+		// Gemini 4 Neon metered rate card: $2/1M input + $12/1M output => $2 + $6 = $8.00!
+		expect(r1.usage.cost.input).toBeCloseTo(2.0, 5);
+		expect(r1.usage.cost.output).toBeCloseTo(6.0, 5);
+		expect(r1.usage.cost.total).toBeCloseTo(8.0, 5);
+		// Warm configOptions synced into AgyModelCatalog without spawning `agy models`!
+		expect(harness.modelCatalog.getModel("gemini-api://gemini-2.5-flash")?.id).toBe(
+			"gemini-api://gemini-2.5-flash",
+		);
+
+		// 2. minimizeEffort clamps high -> minimal for models supporting "minimal" (even with requiresEffort: false).
+		const minimalModel: OmpModel = {
+			...TEST_MODEL,
+			id: "gemini-4-minimal-test",
+			thinking: {
+				mode: "effort",
+				efforts: ["minimal", "low", "medium", "high"],
+				defaultLevel: "high",
+				requiresEffort: false,
+			},
+		};
+		const r2 = await harness.engine
+			.streamSimple(
+				minimalModel,
+				{ messages: [{ role: "user", content: "Minimize effort turn" }] },
+				{ sessionId: "clamp-2", cwd: "/repo", reasoning: "high", minimizeEffort: true },
+			)
+			.result();
+		expect(r2.stopReason).toBe("stop");
+		expect(r2.providerPayload?.effort).toBe("minimal");
+		expect(harness.hostPool.appliedConfigs[1]?.desired.effort).toBe("minimal");
+		await harness.engine.shutdown();
+	});
+
+	test("P1.5/P1.7/P2.6 emits onSessionTitle, onPlanUpdate, onWorkingStatus (cleared on settle/park/abort), onAvailableCommands (replayed), wires providerSessionState, and auto-extracts resource_link", async () => {
+		const titles: Array<{ sessionId: string; agySessionId: string; title: string }> = [];
+		const plans: Array<{
+			sessionId: string;
+			agySessionId: string;
+			entries: Array<{ content: string; status: string; priority?: string }>;
+		}> = [];
+		const working: Array<{ sessionId: string; text: string | undefined }> = [];
+		const commandsEvents: Array<{ sessionId: string; agySessionId: string; commands: AcpAvailableCommand[] }> = [];
+
+		const workspaceDir = makeTempDir();
+		const targetFile = path.join(workspaceDir, "README.md");
+		fs.writeFileSync(targetFile, "# Project\nHello world\n", "utf8");
+
+		const harness = createHarness({
+			onSessionTitle: info => titles.push(info),
+			onPlanUpdate: info => plans.push(info),
+			onWorkingStatus: info => working.push(info),
+			onAvailableCommands: info => commandsEvents.push(info),
+			onPrompt: async ctx => {
+				ctx.emitUpdate({
+					kind: "session_info_update",
+					sessionId: ctx.params.sessionId,
+					title: "Refactor auth flow",
+				});
+				ctx.emitUpdate({
+					kind: "plan",
+					sessionId: ctx.params.sessionId,
+					entries: [
+						{ content: "Read README", status: "completed" },
+						{ content: "Apply patch", status: "in_progress" },
+					],
+				});
+				ctx.emitUpdate({
+					kind: "agent_thought_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "Inspecting...",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "work-1",
+					title: "read_file",
+					toolKind: "read",
+					status: "in_progress",
+				});
+				ctx.emitUpdate({
+					kind: "tool_call_update",
+					sessionId: ctx.params.sessionId,
+					toolCallId: "work-1",
+					status: "completed",
+					output: "done",
+				});
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "All done.",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		// Pre-populate hostPool buffered commands (as emitted right after session/new before bindSession).
+		harness.hostPool.bufferedCommands.set("default-agy-1", [
+			{ name: "compact", description: "Compact conversation" },
+		]);
+
+		const providerSessionState = new Map<string, unknown>();
+		const promptText = "Please inspect @README.md and https://example.com/guide";
+		const res = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: promptText }] },
+				{ sessionId: "telemetry-sess", cwd: workspaceDir, providerSessionState },
+			)
+			.result();
+
+		expect(res.stopReason).toBe("stop");
+		expect(titles).toEqual([
+			{ sessionId: "telemetry-sess", agySessionId: "default-agy-1", title: "Refactor auth flow" },
+		]);
+		expect(plans).toEqual([
+			{
+				sessionId: "telemetry-sess",
+				agySessionId: "default-agy-1",
+				entries: [
+					{ content: "Read README", status: "completed" },
+					{ content: "Apply patch", status: "in_progress" },
+				],
+			},
+		]);
+		expect(commandsEvents).toEqual([
+			{
+				sessionId: "telemetry-sess",
+				agySessionId: "default-agy-1",
+				commands: [{ name: "compact", description: "Compact conversation" }],
+			},
+		]);
+		expect(working.some(w => w.text?.includes("Thinking"))).toBe(true);
+		expect(working.some(w => w.text?.includes("read_file"))).toBe(true);
+		expect(working[working.length - 1]).toEqual({ sessionId: "telemetry-sess", text: undefined });
+
+		// P1.7: autoExtractResourceLinks attached resource_link blocks while preserving user text 100% verbatim!
+		const client = harness.hostPool.getOrCreateClient("default");
+		const sentBlocks = client.promptCalls[0]?.prompt ?? [];
+		expect(sentBlocks.some(b => b.type === "resource_link" && b.uri.includes("README.md"))).toBe(true);
+		expect(sentBlocks.some(b => b.type === "resource_link" && b.uri === "https://example.com/guide")).toBe(true);
+		expect(sentBlocks.some(b => b.type === "text" && b.text === promptText)).toBe(true);
+
+		// P2.6: providerSessionState registered a lightweight close handle that closes the live ACP session!
+		expect(providerSessionState.size).toBe(1);
+		const handle = Array.from(providerSessionState.values())[0] as { close: () => Promise<void> | void };
+		expect(typeof handle.close).toBe("function");
+		await handle.close();
+		expect(client.closeCalls).toEqual(["default-agy-1"]);
+		expect(harness.engine.getActiveConversationId("telemetry-sess")).toBeUndefined();
+		expect(providerSessionState.size).toBe(0);
+
+		await harness.engine.shutdown();
+	});
+
+	test("P1.1 mid-turn live steering handoff: ignores id1 empty-usage end_turn, keeps streaming through multi-steer, settles on idN combined usage, supports reject() fallback and mid-steer abort", async () => {
+		function createMockLiveSteering(): {
+			source: OmpLiveSteering;
+			accepted: UserMessage[][];
+			rejected: UserMessage[][];
+			push: (messages: UserMessage[]) => void;
+		} {
+			const queue: UserMessage[][] = [];
+			const accepted: UserMessage[][] = [];
+			const rejected: UserMessage[][] = [];
+			let waiter: PromiseWithResolvers<void> | undefined;
+
+			const push = (messages: UserMessage[]): void => {
+				queue.push(messages);
+				if (waiter) {
+					const w = waiter;
+					waiter = undefined;
+					w.resolve();
+				}
+			};
+
+			const source: OmpLiveSteering = {
+				wait: async (signal: AbortSignal): Promise<void> => {
+					if (queue.length > 0 || signal.aborted) return;
+					const nextWaiter = Promise.withResolvers<void>();
+					waiter = nextWaiter;
+					const onAbort = (): void => {
+						if (waiter === nextWaiter) waiter = undefined;
+						nextWaiter.resolve();
+					};
+					signal.addEventListener("abort", onAbort, { once: true });
+					try {
+						await nextWaiter.promise;
+					} finally {
+						signal.removeEventListener("abort", onAbort);
+					}
+				},
+				claim: async (signal: AbortSignal): Promise<OmpLiveSteeringClaim | undefined> => {
+					if (signal.aborted || queue.length === 0) return undefined;
+					const batch = queue.shift()!;
+					let settled = false;
+					return {
+						messages: batch,
+						accept: () => {
+							if (settled) return;
+							settled = true;
+							accepted.push(batch);
+						},
+						reject: () => {
+							if (settled) return;
+							settled = true;
+							rejected.push(batch);
+						},
+					};
+				},
+			};
+
+			return { source, accepted, rejected, push };
+		}
+
+		// Case A: Multi-steer ownership handoff (id1 -> id2 -> id3), mirroring live agy 1.5.22 contract!
+		let callSeq = 0;
+		const id1Gate = Promise.withResolvers<AcpPromptResult>();
+		const id2Gate = Promise.withResolvers<AcpPromptResult>();
+		const id3Gate = Promise.withResolvers<AcpPromptResult>();
+		const steerA = createMockLiveSteering();
+
+		const hMulti = createHarness({
+			onPrompt: async ctx => {
+				const seq = ++callSeq;
+				if (seq === 1) {
+					ctx.emitUpdate({
+						kind: "agent_message_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Part1-",
+					});
+					return id1Gate.promise;
+				}
+				if (seq === 2) {
+					// Simulate agy 1.5.22: id1 resolves immediately (~10ms) with empty-usage end_turn!
+					setTimeout(() => id1Gate.resolve({ stopReason: "end_turn" }), 5);
+					ctx.emitUpdate({
+						kind: "agent_message_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Steer1-",
+					});
+					return id2Gate.promise;
+				}
+				// Steer #2 hands off id2 -> id3!
+				setTimeout(() => id2Gate.resolve({ stopReason: "end_turn" }), 5);
+				await Bun.sleep(15);
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "Steer2Done",
+				});
+				return id3Gate.promise;
+			},
+		});
+
+		const streamA = hMulti.engine.streamSimple(
+			TEST_MODEL,
+			{
+				systemPrompt: "HARNESS_SECRET_MUST_NEVER_BE_SENT",
+				messages: [{ role: "user", content: "Original prompt" }],
+			},
+			{ sessionId: "steer-multi", cwd: "/repo", liveSteering: steerA.source },
+		);
+
+		await Bun.sleep(15);
+		steerA.push([{ role: "user", content: "STOP and steer #1" }]);
+		await Bun.sleep(25);
+		expect(hMulti.hostPool.activeLeases).toBe(1); // Lease STILL held after id1 handoff!
+
+		steerA.push([{ role: "user", content: "Now steer #2 verbatim" }]);
+		await Bun.sleep(30);
+		expect(hMulti.hostPool.activeLeases).toBe(1); // Lease STILL held after id2 handoff!
+
+		id3Gate.resolve({
+			stopReason: "end_turn",
+			usage: {
+				inputTokens: 32_755,
+				outputTokens: 4_505,
+				cachedReadTokens: 27_414,
+				thoughtTokens: 2_333,
+				totalTokens: 64_674,
+			},
+		});
+
+		const resA = await streamA.result();
+		expect(resA.stopReason).toBe("stop");
+		expect(resA.content).toEqual([{ type: "text", text: "Part1-Steer1-Steer2Done" }]);
+		expect(resA.usage.input).toBe(32_755);
+		expect(resA.usage.output).toBe(4_505);
+		expect(resA.usage.cacheRead).toBe(27_414);
+		expect(resA.usage.reasoningTokens).toBe(2_333);
+		expect(resA.usage.totalTokens).toBe(64_674);
+		expect(steerA.accepted.length).toBe(2);
+		expect(steerA.rejected.length).toBe(0);
+		expect(hMulti.hostPool.activeLeases).toBe(0);
+
+		// Verify verbatim steering text and zero systemPrompt leakage in all dispatched prompts.
+		const multiClient = hMulti.hostPool.getOrCreateClient("default");
+		expect(multiClient.promptCalls.length).toBe(3);
+		expect(JSON.stringify(multiClient.promptCalls)).not.toContain("HARNESS_SECRET_MUST_NEVER_BE_SENT");
+		expect(multiClient.promptCalls[1]?.prompt).toEqual([{ type: "text", text: "STOP and steer #1" }]);
+		expect(multiClient.promptCalls[2]?.prompt).toEqual([{ type: "text", text: "Now steer #2 verbatim" }]);
+		await hMulti.engine.shutdown();
+
+		// Case B: Dispatch failure triggers claimed.reject() fallback and restores ownership to id1!
+		let rejectSeq = 0;
+		const id1FallbackGate = Promise.withResolvers<AcpPromptResult>();
+		const steerB = createMockLiveSteering();
+
+		const hReject = createHarness({
+			onPrompt: async ctx => {
+				const seq = ++rejectSeq;
+				if (seq === 1) {
+					ctx.emitUpdate({
+						kind: "agent_message_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Original-",
+					});
+					return id1FallbackGate.promise;
+				}
+				throw new AcpRpcError("Concurrent prompt rejected", -32600, undefined, "session/prompt");
+			},
+		});
+
+		const streamB = hReject.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "Start turn" }] },
+			{ sessionId: "steer-reject", cwd: "/repo", liveSteering: steerB.source },
+		);
+		await Bun.sleep(15);
+		steerB.push([{ role: "user", content: "Deferred steer" }]);
+		await Bun.sleep(25);
+
+		expect(steerB.accepted.length).toBe(0);
+		expect(steerB.rejected.length).toBe(1);
+
+		// Original turn id1 still owns the stream and completes normally!
+		id1FallbackGate.resolve({ stopReason: "end_turn" });
+		const resB = await streamB.result();
+		expect(resB.stopReason).toBe("stop");
+		expect(resB.content).toEqual([{ type: "text", text: "Original-" }]);
+		expect(hReject.hostPool.activeLeases).toBe(0);
+		await hReject.engine.shutdown();
+
+		// Case C: Clean abort mid-steer aborts both id1 and id2 signals and releases lease!
+		let abortSeq = 0;
+		const seenSignals: Array<AbortSignal | undefined> = [];
+		const id1AbortGate = Promise.withResolvers<AcpPromptResult>();
+		const steerC = createMockLiveSteering();
+		const abortCtrl = new AbortController();
+
+		const hAbort = createHarness({
+			onPrompt: async ctx => {
+				const seq = ++abortSeq;
+				seenSignals.push(ctx.params.signal);
+				if (seq === 1) {
+					ctx.emitUpdate({
+						kind: "agent_message_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Working...",
+					});
+					return id1AbortGate.promise;
+				}
+				id1AbortGate.resolve({ stopReason: "end_turn" });
+				return new Promise<AcpPromptResult>(() => {});
+			},
+		});
+
+		const streamC = hAbort.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "Long turn" }] },
+			{ sessionId: "steer-abort", cwd: "/repo", signal: abortCtrl.signal, liveSteering: steerC.source },
+		);
+		await Bun.sleep(15);
+		steerC.push([{ role: "user", content: "Steer then cancel" }]);
+		await Bun.sleep(25);
+		expect(steerC.accepted.length).toBe(1);
+
+		abortCtrl.abort();
+		const resC = await streamC.result();
+		expect(resC.stopReason).toBe("aborted");
+		expect(seenSignals.length).toBe(2);
+		expect(seenSignals[0]?.aborted).toBe(true);
+		expect(seenSignals[1]?.aborted).toBe(true);
+		expect(hAbort.hostPool.activeLeases).toBe(0);
+		await hAbort.engine.shutdown();
+	});
+
+	test("P0.3/P1.5/P2.6 clears onWorkingStatus on park & abort, resets hasBackgroundDelegation after text resumes, and scopes providerSessionState.releaseSession", async () => {
+		const workingEvents: Array<{ sessionId: string; text: string | undefined }> = [];
+		const notices: Array<{ level: string; message: string }> = [];
+		let capturedOnToolCall: McpBridgeOptions["onToolCall"] | undefined;
+		let nowMs = 1_765_000_000_000;
+		let mode: "park" | "abort" | "bg-reset" | "plain" = "park";
+
+		const harness = createHarness({
+			clock: { now: () => nowMs },
+			silenceWarningMs: 25,
+			onWorkingStatus: info => workingEvents.push(info),
+			onNotice: (level, message) => notices.push({ level, message }),
+			mcpBridgeFactory: opts => {
+				capturedOnToolCall = opts.onToolCall;
+				return {
+					start: async () => {},
+					stop: async () => {},
+					setTools: () => {},
+					getAcpServerSpec: () => ({
+						type: "http",
+						name: "omp-additive-tools",
+						url: "http://127.0.0.1:18999/mcp",
+					}),
+					resolveToolResult: () => true,
+					cancelAllPending: () => {},
+				};
+			},
+			onPrompt: async ctx => {
+				if (mode === "park") {
+					ctx.emitUpdate({
+						kind: "agent_thought_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Calling additive tool...",
+					});
+					capturedOnToolCall?.({
+						callId: "park-ws-1",
+						toolName: "custom_ws_tool",
+						args: {},
+						resolve: () => {},
+					});
+					return new Promise<AcpPromptResult>(() => {});
+				}
+				if (mode === "abort") {
+					ctx.emitUpdate({
+						kind: "tool_call",
+						sessionId: ctx.params.sessionId,
+						toolCallId: "abort-ws-1",
+						title: "run_command",
+						status: "in_progress",
+					});
+					return new Promise<AcpPromptResult>(() => {});
+				}
+				if (mode === "bg-reset") {
+					ctx.emitUpdate({
+						kind: "tool_call",
+						sessionId: ctx.params.sessionId,
+						toolCallId: "bg-sub-1",
+						title: "invoke_subagent",
+						status: "completed",
+					});
+					// Real assistant output resumes -> clears hasBackgroundDelegation!
+					ctx.emitUpdate({
+						kind: "agent_message_chunk",
+						sessionId: ctx.params.sessionId,
+						text: "Subagent done; continuing...",
+					});
+					// Single quiet interval after text resumed must now emit normal warning (not deferred 3x as background!).
+					nowMs += 600_000;
+					await Bun.sleep(40);
+					return { stopReason: "end_turn" };
+				}
+				ctx.emitUpdate({
+					kind: "agent_message_chunk",
+					sessionId: ctx.params.sessionId,
+					text: "ok",
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		// 1. Park clears onWorkingStatus to undefined!
+		const parked = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{
+					messages: [{ role: "user", content: "Run additive" }],
+					tools: [{ name: "custom_ws_tool", description: "additive" }],
+				},
+				{ sessionId: "ws-park-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(parked.stopReason).toBe("toolUse");
+		expect(workingEvents.filter(e => e.sessionId === "ws-park-sess").at(-1)).toEqual({
+			sessionId: "ws-park-sess",
+			text: undefined,
+		});
+		await harness.engine.closeSession("ws-park-sess");
+
+		// 2. Abort clears onWorkingStatus to undefined!
+		mode = "abort";
+		const abortCtrl = new AbortController();
+		const abortStream = harness.engine.streamSimple(
+			TEST_MODEL,
+			{ messages: [{ role: "user", content: "Abort me" }] },
+			{ sessionId: "ws-abort-sess", cwd: "/repo", signal: abortCtrl.signal },
+		);
+		await Bun.sleep(10);
+		abortCtrl.abort();
+		const abortedRes = await abortStream.result();
+		expect(abortedRes.stopReason).toBe("aborted");
+		expect(workingEvents.filter(e => e.sessionId === "ws-abort-sess").at(-1)).toEqual({
+			sessionId: "ws-abort-sess",
+			text: undefined,
+		});
+
+		// 3. hasBackgroundDelegation resets after agent_message_chunk resumes!
+		mode = "bg-reset";
+		const bgRes = await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "bg reset check" }] },
+				{ sessionId: "bg-reset-sess", cwd: "/repo" },
+			)
+			.result();
+		expect(bgRes.stopReason).toBe("stop");
+		expect(notices.some(n => n.level === "warning" && n.message.includes("quiet"))).toBe(true);
+
+		// 4. providerSessionState.releaseSession(sideId) closes ONLY the side session, keeping main warm!
+		mode = "plain";
+		const sharedState = new Map<string, unknown>();
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "main" }] },
+				{ sessionId: "main-keep", cwd: "/repo", providerSessionState: sharedState },
+			)
+			.result();
+		const sideId = "main-keep:side:abc123";
+		await harness.engine
+			.streamSimple(
+				TEST_MODEL,
+				{ messages: [{ role: "user", content: "side" }] },
+				{ sessionId: sideId, cwd: "/repo", providerSessionState: sharedState },
+			)
+			.result();
+
+		expect(sharedState.size).toBe(2);
+		for (const entry of Array.from(sharedState.values())) {
+			(entry as { releaseSession?: (id: string) => void }).releaseSession?.(sideId);
+		}
+		await Bun.sleep(10);
+		expect(harness.engine.getActiveConversationId(sideId)).toBeUndefined();
+		expect(harness.engine.getActiveConversationId("main-keep")).toBeDefined();
+		expect(sharedState.size).toBe(1);
 
 		await harness.engine.shutdown();
 	});

@@ -104,6 +104,30 @@ describe("filterAdditiveOmpTools", () => {
 		});
 		expect(optedIn.map(t => t.name)).toEqual(["exit_plan_mode", "custom_lookup"]);
 	});
+
+	test("unconditionally excludes antigravity_browser and BRIDGE_DELEGATION_TOOLS regardless of case or allowExtraNames", () => {
+		const tools: OmpToolSchema[] = [
+			{ name: "antigravity_browser", description: "browser delegation" },
+			{ name: "ANTIGRAVITY_BROWSER", description: "uppercase browser delegation" },
+			{ name: "Antigravity_Browser", description: "mixed-case browser delegation" },
+			{ name: "antigravity_inspect_media", description: "media delegation" },
+			{ name: "Antigravity_Research", description: "research delegation" },
+			{ name: "ANTIGRAVITY_WORKFLOW", description: "workflow delegation" },
+			{ name: "safe_custom_tool", description: "allowed additive tool" },
+		];
+
+		const filtered = filterAdditiveOmpTools(tools, {
+			allowExtraNames: new Set([
+				"antigravity_browser",
+				"ANTIGRAVITY_BROWSER",
+				"antigravity_inspect_media",
+				"antigravity_research",
+				"antigravity_workflow",
+			]),
+		});
+
+		expect(filtered.map(t => t.name)).toEqual(["safe_custom_tool"]);
+	});
 });
 
 describe("McpBridgeServer HTTP auth, protocol negotiation, and schema sanitization", () => {
@@ -189,12 +213,15 @@ describe("McpBridgeServer HTTP auth, protocol negotiation, and schema sanitizati
 		const emptyBody = (await emptyList.json()) as JsonRpcResponseBody;
 		expect(emptyBody.result?.tools).toEqual([]);
 
-		// Even if core tools are passed directly into setTools, they are structurally blocked.
+		// Even if core tools or delegation tools are passed directly into setTools, they are structurally blocked.
 		server.setTools([
 			{ name: "read", description: "blocked core" },
 			{ name: "edit", description: "blocked core" },
 			{ name: "bash", description: "blocked core" },
 			{ name: "AskAntigravity", description: "blocked core" },
+			{ name: "antigravity_browser", description: "blocked delegation recursion" },
+			{ name: "ANTIGRAVITY_BROWSER", description: "blocked delegation recursion uppercase" },
+			{ name: "antigravity_research", description: "blocked delegation recursion" },
 			{
 				name: "ticket_search",
 				description: "Search internal issue tracker",
@@ -599,5 +626,231 @@ describe("McpBridgeServer parked calls, early-ack, and bridge_poll_result escala
 		});
 		expect(streamedRes.status).toBe(413);
 		expect(calls.length).toBe(0);
+	});
+
+	test("forwards ImageContent blocks alongside text for both inline and bridge_poll_result tool calls", async () => {
+		const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		const webpBase64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+		const { server } = await startServer({
+			earlyAckMs: 40,
+			pollLongWaitMs: 300,
+			onToolCall: call => {
+				if (call.toolName === "render_chart") {
+					call.resolve({
+						text: "Rendered chart successfully.",
+						images: [{ data: pngBase64, mimeType: "image/png" }],
+					});
+				} else if (call.toolName === "image_only_tool") {
+					call.resolve({
+						text: "",
+						images: [{ data: webpBase64, mimeType: "image/webp" }],
+					});
+				}
+			},
+		});
+		server.setTools([
+			{ name: "render_chart", description: "Render a chart image" },
+			{ name: "image_only_tool", description: "Return only an image" },
+			{ name: "slow_screenshot", description: "Take a slow screenshot" },
+		]);
+
+		// 1. Inline text + image
+		const inlineRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 80,
+			method: "tools/call",
+			params: { name: "render_chart", arguments: {} },
+		});
+		const inlineBody = (await inlineRes.json()) as JsonRpcResponseBody;
+		expect(inlineBody.result).toEqual({
+			content: [
+				{ type: "text", text: "Rendered chart successfully." },
+				{ type: "image", data: pngBase64, mimeType: "image/png" },
+			],
+			isError: false,
+		});
+
+		// 2. Inline image-only (empty text omitted when images present)
+		const imgOnlyRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 81,
+			method: "tools/call",
+			params: { name: "image_only_tool", arguments: {} },
+		});
+		const imgOnlyBody = (await imgOnlyRes.json()) as JsonRpcResponseBody;
+		expect(imgOnlyBody.result).toEqual({
+			content: [{ type: "image", data: webpBase64, mimeType: "image/webp" }],
+			isError: false,
+		});
+
+		// 3. Slow call via early-ack + bridge_poll_result preserves images cleanly
+		const slowAckRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 82,
+			method: "tools/call",
+			params: { name: "slow_screenshot", arguments: {} },
+		});
+		const { call_id } = JSON.parse(
+			firstContentText((await slowAckRes.json()) as JsonRpcResponseBody),
+		) as { call_id: string };
+
+		setTimeout(() => {
+			server.resolveToolResult(call_id, {
+				text: "Captured viewport",
+				images: [
+					{ data: pngBase64, mimeType: "image/png" },
+					{ data: webpBase64, mimeType: "image/webp" },
+				],
+			});
+		}, 15);
+
+		const pollRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 83,
+			method: "tools/call",
+			params: { name: POLL_TOOL_NAME, arguments: { call_id } },
+		});
+		const pollBody = (await pollRes.json()) as JsonRpcResponseBody;
+		expect(pollBody.result).toEqual({
+			content: [
+				{ type: "text", text: "Captured viewport" },
+				{ type: "image", data: pngBase64, mimeType: "image/png" },
+				{ type: "image", data: webpBase64, mimeType: "image/webp" },
+			],
+			isError: false,
+		});
+	});
+
+	test("handles notifications/cancelled for in-flight, queued, and bridge_poll_result calls without hanging", async () => {
+		const cancelledEvents: Array<{ callId: string; reason?: string }> = [];
+		const { server, calls } = await startServer({
+			earlyAckMs: 2_000,
+			pollLongWaitMs: 2_000,
+			onToolCall: call => {
+				if (call.toolName === "queued_job") {
+					call.deferEarlyAck?.();
+				}
+			},
+			onToolCallCancelled: (callId, reason) => {
+				cancelledEvents.push({ callId, reason });
+			},
+		});
+		server.setTools([
+			{ name: "long_job", description: "In-flight slow tool" },
+			{ name: "queued_job", description: "Deferred early-ack tool" },
+		]);
+
+		// 1. Cancel an in-flight tools/call via numeric requestId (redacts secrets in reason)
+		const inFlightPromise = postRpc(server, {
+			jsonrpc: "2.0",
+			id: 90,
+			method: "tools/call",
+			params: { name: "long_job", arguments: {} },
+		});
+		await Bun.sleep(15);
+		expect(calls.length).toBe(1);
+		const firstCallId = calls[0]!.callId;
+		expect(server.pendingCount).toBe(1);
+
+		const cancelRes1 = await postRpc(server, {
+			jsonrpc: "2.0",
+			method: "notifications/cancelled",
+			params: { requestId: 90, reason: "Aborted with Bearer secret_token_1234567890" },
+		});
+		expect(cancelRes1.status).toBe(202);
+
+		const inFlightBody = (await (await inFlightPromise).json()) as JsonRpcResponseBody;
+		expect(inFlightBody.result).toEqual({
+			content: [{ type: "text", text: "Aborted with Bearer <redacted>" }],
+			isError: true,
+		});
+		expect(server.pendingCount).toBe(0);
+		expect(cancelledEvents).toEqual([
+			{ callId: firstCallId, reason: "Aborted with Bearer <redacted>" },
+		]);
+		// Late host resolve after cancellation is a clean no-op
+		expect(server.resolveToolResult(firstCallId, { text: "late" })).toBe(false);
+
+		// 2. Cancel a queued deferEarlyAck() call via string requestId
+		const queuedPromise = postRpc(server, {
+			jsonrpc: "2.0",
+			id: "req-queued-1",
+			method: "tools/call",
+			params: { name: "queued_job", arguments: {} },
+		});
+		await Bun.sleep(15);
+		const secondCallId = calls[1]!.callId;
+		expect(server.pendingCount).toBe(1);
+
+		const cancelRes2 = await postRpc(server, {
+			jsonrpc: "2.0",
+			method: "notifications/cancelled",
+			params: { requestId: "req-queued-1", reason: "Queue cancelled" },
+		});
+		expect(cancelRes2.status).toBe(202);
+
+		const queuedBody = (await (await queuedPromise).json()) as JsonRpcResponseBody;
+		expect(queuedBody.result).toEqual({
+			content: [{ type: "text", text: "Queue cancelled" }],
+			isError: true,
+		});
+		expect(server.pendingCount).toBe(0);
+		expect(cancelledEvents[1]).toEqual({ callId: secondCallId, reason: "Queue cancelled" });
+
+		// 3. Unknown requestId notification is a safe no-op returning 202
+		const unknownCancel = await postRpc(server, {
+			jsonrpc: "2.0",
+			method: "notifications/cancelled",
+			params: { requestId: "does-not-exist" },
+		});
+		expect(unknownCancel.status).toBe(202);
+		expect(cancelledEvents.length).toBe(2);
+	});
+
+	test("handles notifications/cancelled targeting an active bridge_poll_result long-poll", async () => {
+		const cancelledIds: string[] = [];
+		const { server } = await startServer({
+			earlyAckMs: 30,
+			pollLongWaitMs: 2_000,
+			onToolCallCancelled: callId => {
+				cancelledIds.push(callId);
+			},
+		});
+		server.setTools([{ name: "pollable_job", description: "Long-running job" }]);
+
+		const ackRes = await postRpc(server, {
+			jsonrpc: "2.0",
+			id: 100,
+			method: "tools/call",
+			params: { name: "pollable_job", arguments: {} },
+		});
+		const { call_id } = JSON.parse(
+			firstContentText((await ackRes.json()) as JsonRpcResponseBody),
+		) as { call_id: string };
+		expect(server.pendingCount).toBe(1);
+
+		const pollPromise = postRpc(server, {
+			jsonrpc: "2.0",
+			id: 101,
+			method: "tools/call",
+			params: { name: POLL_TOOL_NAME, arguments: { call_id } },
+		});
+		await Bun.sleep(20);
+
+		const cancelPoll = await postRpc(server, {
+			jsonrpc: "2.0",
+			method: "notifications/cancelled",
+			params: { requestId: 101, reason: "User stopped waiting" },
+		});
+		expect(cancelPoll.status).toBe(202);
+
+		const pollBody = (await (await pollPromise).json()) as JsonRpcResponseBody;
+		expect(pollBody.result).toEqual({
+			content: [{ type: "text", text: "User stopped waiting" }],
+			isError: true,
+		});
+		expect(server.pendingCount).toBe(0);
+		expect(cancelledIds).toEqual([call_id]);
 	});
 });

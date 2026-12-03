@@ -9,6 +9,7 @@ import {
 	FIVE_HOURS_MS,
 	WEEKLY_MS,
 	antigravityRankingStrategy,
+	parseAgyCreditsJson,
 	parseAgyUsageJson,
 	quotaSnapshotToOmpReport,
 } from "../src/core/usage.ts";
@@ -469,5 +470,148 @@ describe("antigravityRankingStrategy", () => {
 
 		expect(geminiVerdict?.healthy).toBe(false);
 		expect(tpVerdict?.healthy).toBe(true);
+	});
+});
+
+describe("parseAgyCreditsJson & AgyUsageService.fetchProfileCredits", () => {
+	test("parseAgyCreditsJson parses live agy -p /credits JSON with noise tolerance and clean null fallback", () => {
+		const stdout = `[info] ls startup\n${JSON.stringify({
+			status: "SUCCESS",
+			command: {
+				name: "credits",
+				data: {
+					remaining_credits: 1450,
+					total_credits: 2000,
+					used_credits: 550,
+					reset_time: "1970-01-01T00:00:00Z",
+				},
+			},
+		})}\n`;
+
+		const snap = parseAgyCreditsJson(stdout, "work", 1_765_000_000_000);
+		expect(snap).not.toBeNull();
+		expect(snap?.profileId).toBe("work");
+		expect(snap?.remainingCredits).toBe(1450);
+		expect(snap?.totalCredits).toBe(2000);
+		expect(snap?.usedCredits).toBe(550);
+		expect(snap?.resetsAtMs).toBeUndefined();
+
+		expect(parseAgyCreditsJson("", "default")).toBeNull();
+		expect(parseAgyCreditsJson("not json", "default")).toBeNull();
+		expect(parseAgyCreditsJson('{"command":{"name":"credits","data":{}}}', "default")).toBeNull();
+	});
+
+	test("fetchProfileCredits runs agy -p '/credits' --output-format json with 5m TTL, 30s spacing, coalescing, and null fallback", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: "/home/dev" }, clock: fakeClock.clock });
+		store.load();
+		const profile = store.upsertProfile({
+			id: "work",
+			label: "Work",
+			kind: "agy-acp",
+			authMethod: "oauth-business",
+			billingClass: "subscription",
+			storage: "isolated",
+			priority: 1,
+			enabled: true,
+		});
+
+		let execCount = 0;
+		const seenArgs: string[][] = [];
+		let pendingDeferred: PromiseWithResolvers<SubprocessResult> | undefined;
+		let creditsValue = 900;
+		let shouldFail = false;
+
+		const runner: AgyCommandRunner = {
+			exec(_bin, args, options): Promise<SubprocessResult> {
+				execCount += 1;
+				seenArgs.push([...args]);
+				expect(options.env.HOME).toBe(path.join(rootDir, "profiles", "work"));
+				if (pendingDeferred) {
+					return pendingDeferred.promise;
+				}
+				if (shouldFail) {
+					return Promise.resolve({ exitCode: 2, stdout: "", stderr: "unsupported" });
+				}
+				return Promise.resolve({
+					exitCode: 0,
+					stdout: JSON.stringify({
+						command: { name: "credits", data: { remaining_credits: creditsValue } },
+					}),
+					stderr: "",
+				});
+			},
+		};
+
+		const service = new AgyUsageService({
+			binaryPath: "/usr/bin/agy",
+			profileStore: store,
+			runner,
+			clock: fakeClock.clock,
+		});
+
+		// 1. In-flight coalescing: 3 concurrent calls spawn ONLY 1 subprocess.
+		pendingDeferred = Promise.withResolvers<SubprocessResult>();
+		const p1 = service.fetchProfileCredits(profile);
+		const p2 = service.fetchProfileCredits(profile);
+		const p3 = service.fetchProfileCredits(profile);
+
+		pendingDeferred.resolve({
+			exitCode: 0,
+			stdout: JSON.stringify({
+				command: { name: "credits", data: { remaining_credits: 1200 } },
+			}),
+			stderr: "",
+		});
+		pendingDeferred = undefined;
+
+		const [c1, c2, c3] = await Promise.all([p1, p2, p3]);
+		expect(execCount).toBe(1);
+		expect(seenArgs[0]).toEqual(["-p", "/credits", "--output-format", "json"]);
+		expect(c1?.remainingCredits).toBe(1200);
+		expect(c2?.remainingCredits).toBe(1200);
+		expect(c3?.remainingCredits).toBe(1200);
+		expect(service.getCachedCredits("work")?.remainingCredits).toBe(1200);
+
+		// 2. Fresh 5m TTL cache hit at +2m (zero subprocess calls).
+		fakeClock.advance(2 * 60_000);
+		const hit = await service.fetchProfileCredits(profile);
+		expect(execCount).toBe(1);
+		expect(hit?.remainingCredits).toBe(1200);
+
+		// 3. Forced refresh after >= 30s spacing executes probe.
+		creditsValue = 950;
+		const refreshed = await service.fetchProfileCredits(profile, { force: true });
+		expect(execCount).toBe(2);
+		expect(refreshed?.remainingCredits).toBe(950);
+
+		// 4. Forced refresh within 30s min spacing (+15s) is throttled and returns cached snapshot.
+		fakeClock.advance(15_000);
+		const throttled = await service.fetchProfileCredits(profile, { force: true });
+		expect(execCount).toBe(2);
+		expect(throttled?.remainingCredits).toBe(950);
+
+		// 5. After 5m TTL expires, non-forced fetch refreshes cleanly; failures return null without throwing.
+		fakeClock.advance(5 * 60_000);
+		shouldFail = true;
+		const failed = await service.fetchProfileCredits(profile);
+		expect(execCount).toBe(3);
+		expect(failed).toBeNull();
+
+		// 6. Metered profiles skip `/credits` completely (returns null, 0 subprocess calls).
+		const metered: AccountProfile = {
+			id: "payg",
+			label: "PAYG",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			storage: "isolated",
+			apiKeyEnvVar: "GEMINI_API_KEY",
+			priority: 2,
+			enabled: true,
+		};
+		expect(await service.fetchProfileCredits(metered)).toBeNull();
+		expect(execCount).toBe(3);
 	});
 });

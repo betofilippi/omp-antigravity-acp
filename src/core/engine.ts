@@ -27,6 +27,7 @@
  */
 
 import * as crypto from "node:crypto";
+import * as path from "node:path";
 import {
 	AcpRpcError,
 	type AcpSessionHandlers,
@@ -53,57 +54,78 @@ import {
 	filterAdditiveOmpTools,
 	McpBridgeServer,
 	type McpBridgeOptions,
+	type McpToolImage,
 	type McpToolResult,
 	type ParkedToolCall,
 } from "./mcp-bridge.ts";
-import type { AcpConfigResolution, ResolvedAgyModelSpec } from "./models.ts";
+import {
+	getMeteredRateCard,
+	type AcpConfigResolution,
+	type ResolvedAgyModelSpec,
+} from "./models.ts";
 import type { ProfileEnvBuild } from "./profiles.ts";
 import { isTransientSessionId, SessionStore } from "./session-store.ts";
 import { StepWriter, type StepDisplayMode } from "./step-writer.ts";
-import type {
-	AccountProfile,
-	AcpAuthMethodId,
-	AcpConfigOption,
-	AcpElicitationRequest,
-	AcpElicitationResponse,
-	AcpMcpServerHttp,
-	AcpMcpServerSpec,
-	AcpPermissionRequest,
-	AcpPermissionResponse,
-	AcpPromptResult,
-	AcpSessionInfo,
-	AcpSessionUpdate,
-	AgyApprovalMode,
-	AgySessionMode,
-	AntigravityProviderPayload,
-	AssistantMessageEventStream,
-	BridgeLogger,
-	ClassifiedError,
-	Clock,
-	CooldownEntry,
-	Effort,
-	ModelFamily,
-	OmpContext,
-	OmpModel,
-	OmpToolSchema,
-	ProfilesConfigFile,
-	RouteDecision,
-	RouteFailure,
-	RouteOutcome,
-	RouteRequest,
-	SessionBindingRecord,
-	SimpleStreamOptions,
-	StreamFactory,
-	ToolResultMessage,
+import {
+	normalizeAgyModeId,
+	type AccountProfile,
+	type AcpAuthMethodId,
+	type AcpAvailableCommand,
+	type AcpConfigOption,
+	type AcpElicitationRequest,
+	type AcpElicitationResponse,
+	type AcpMcpServerHttp,
+	type AcpMcpServerSpec,
+	type AcpPermissionRequest,
+	type AcpPermissionResponse,
+	type AcpPromptContentBlock,
+	type AcpPromptResult,
+	type AcpSessionInfo,
+	type AcpSessionUpdate,
+	type AgyApprovalMode,
+	type AgyCanonicalSessionMode,
+	type AgySessionMode,
+	type AntigravityProviderPayload,
+	type AssistantMessageEventStream,
+	type BridgeLogger,
+	type ClassifiedError,
+	type Clock,
+	type CooldownEntry,
+	type Effort,
+	type ModelFamily,
+	type OmpContext,
+	type OmpLiveSteering,
+	type OmpModel,
+	type OmpToolSchema,
+	type ProfilesConfigFile,
+	type ProviderModelConfig,
+	type RouteDecision,
+	type RouteFailure,
+	type RouteOutcome,
+	type RouteRequest,
+	type SessionBindingRecord,
+	type SimpleStreamOptions,
+	type StreamFactory,
+	type ToolResultMessage,
+	type UserContentBlock,
+	type UserMessage,
 } from "./types.ts";
 
 const DEFAULT_SILENCE_WARNING_MS = 600_000;
 const AUTH_RETRY_WINDOW_MS = 5 * 60 * 1000;
+const MAX_AUTH_RETRY_ENTRIES = 256;
 const MAX_OVERFLOW_HOPS = 2;
 const MAX_DECEPTIVE_BUFFER_CHARS = 1_200;
+const SESSION_CLOSE_TIMEOUT_MS = 500;
 const SHUTDOWN_CANCEL_TIMEOUT_MS = 200;
+const SHUTDOWN_CLOSE_TIMEOUT_MS = 200;
 const SHUTDOWN_HOST_POOL_TIMEOUT_MS = 1_200;
 const MAX_NAMED_MCP_BRIDGES = 32;
+const MAX_CACHED_AVAILABLE_COMMANDS_SESSIONS = 64;
+const MAX_ACCUMULATED_TOOL_TEXT_CHARS = 256 * 1024;
+const STEER_EMPTY_CLAIM_BACKOFF_MS = 25;
+
+const EFFORT_ORDER: readonly Effort[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 const DEFAULT_CLOCK: Clock = { now: () => Date.now() };
 
@@ -153,6 +175,11 @@ export interface EngineHostPool {
 		session: AcpSessionInfo,
 		desired: DesiredSessionConfig,
 	): Promise<AppliedSessionConfigResult>;
+	getAvailableCommands?(agySessionId: string, profileId?: string): AcpAvailableCommand[];
+	getSessionInfo?(
+		agySessionId: string,
+		profileId?: string,
+	): { title?: string; updatedAt?: string } | undefined;
 	shutdownAll(forceKillMs?: number): Promise<void>;
 }
 
@@ -178,6 +205,8 @@ export interface EngineAccountRouter {
 }
 
 export interface EngineModelCatalog {
+	getModel?(modelId: string): ProviderModelConfig | undefined;
+	syncFromAcpConfigOptions?(configOptions: readonly AcpConfigOption[] | undefined): boolean;
 	resolveForTurn(
 		modelId: string,
 		effort?: Effort,
@@ -196,6 +225,7 @@ export interface EngineMcpBridge {
 	setTools(tools: readonly OmpToolSchema[]): void;
 	getAcpServerSpec(): AcpMcpServerHttp;
 	resolveToolResult(callId: string, result: McpToolResult): boolean;
+	cancelToolCall?(callId: string, reason?: string): boolean;
 	cancelAllPending(reason: string): void;
 }
 
@@ -218,16 +248,30 @@ export interface AntigravityEngineOptions {
 	onPermissionRequest?: (
 		req: AcpPermissionRequest,
 		ctx: { sessionId: string; profileId: string; approvalMode?: AgyApprovalMode },
+		options?: { signal?: AbortSignal },
 	) => Promise<AcpPermissionResponse>;
 	onElicitationRequest?: (
 		req: AcpElicitationRequest,
 		ctx: { sessionId: string; profileId: string },
+		options?: { signal?: AbortSignal },
 	) => Promise<AcpElicitationResponse>;
 	onNotice?: (
 		level: "info" | "warning" | "error",
 		message: string,
 		meta?: Record<string, unknown>,
 	) => void;
+	onSessionTitle?: (info: { sessionId: string; agySessionId: string; title: string }) => void;
+	onPlanUpdate?: (info: {
+		sessionId: string;
+		agySessionId: string;
+		entries: Array<{ content: string; status: string; priority?: string }>;
+	}) => void;
+	onWorkingStatus?: (info: { sessionId: string; text: string | undefined }) => void;
+	onAvailableCommands?: (info: {
+		sessionId: string;
+		agySessionId: string;
+		commands: AcpAvailableCommand[];
+	}) => void;
 }
 
 // ============================================================================
@@ -363,6 +407,7 @@ interface NativeToolRecord {
 	locations?: Array<{ path: string; line?: number }>;
 	output?: string;
 	diff?: string;
+	rawOutputFallback?: string;
 	emitted: boolean;
 }
 
@@ -370,10 +415,18 @@ type PromptOutcome =
 	| { kind: "result"; result: AcpPromptResult }
 	| { kind: "error"; error: unknown };
 
+interface PromptTrackingRecord {
+	token: symbol;
+	settled: boolean;
+	outcome?: PromptOutcome;
+}
+
 interface LiveSessionCacheEntry {
 	agySessionId: string;
 	profileId: string;
 	cwd: string;
+	mcpFingerprint: string;
+	extraDirsFingerprint: string;
 	client: EngineAcpClient;
 	sessionInfo: AcpSessionInfo;
 	modelSlug: string;
@@ -384,6 +437,7 @@ interface LiveSessionCacheEntry {
 interface ActiveTurnState {
 	sessionKey: string;
 	isEphemeral: boolean;
+	isSubagent: boolean;
 	agySessionId: string;
 	profile: AccountProfile;
 	profileHash: string;
@@ -403,6 +457,12 @@ interface ActiveTurnState {
 	timer: ParkPausableTimer;
 	turnAbort: AbortController;
 	releaseInFlight: () => void;
+
+	/** Active `session/prompt` ownership token & tracking record (updated atomically on mid-turn steering handoff). */
+	activePromptToken: symbol;
+	activePromptRecord: PromptTrackingRecord;
+	steerLoopAbort?: AbortController;
+	steerAcceptedCount: number;
 
 	/** Monotonic set of started toolCallIds (native, MCP, permission). Never decremented. */
 	startedToolIds: Set<string>;
@@ -427,6 +487,12 @@ interface ActiveTurnState {
 	parkedOutcome?: PromptOutcome;
 	pendingNoticeBuffer: string;
 	latestContextTokens?: number;
+
+	lastWorkingStatus?: string;
+	availableCommandsEmitted: boolean;
+	sessionTitleEmitted: boolean;
+	providerSessionState?: Map<string, unknown>;
+	providerStateKey?: string;
 
 	/** True once the turn has parked at least once (detached from initial retry loop). */
 	everParked: boolean;
@@ -584,18 +650,165 @@ function extractTrailingToolResults(context: OmpContext): ToolResultMessage[] {
 }
 
 function formatToolResultPayload(msg: ToolResultMessage): McpToolResult {
-	const parts: string[] = [];
+	const textParts: string[] = [];
+	const images: McpToolImage[] = [];
 	for (const block of msg.content) {
 		if (block.type === "text") {
-			parts.push(block.text);
+			textParts.push(block.text);
 		} else if (block.type === "image") {
-			parts.push(`[image: ${block.mimeType}, ${block.data.length} base64 chars]`);
+			const mimeType = block.mimeType.trim();
+			if (block.data.length > 0 && mimeType.length > 0) {
+				images.push({
+					data: block.data,
+					mimeType,
+				});
+			}
 		}
 	}
 	return {
-		text: parts.join("\n"),
+		text: textParts.join("\n"),
+		...(images.length > 0 ? { images } : {}),
 		isError: Boolean(msg.isError),
 	};
+}
+
+function cloneAvailableCommands(commands: readonly AcpAvailableCommand[]): AcpAvailableCommand[] {
+	return commands.map(cmd => ({
+		name: cmd.name,
+		...(cmd.description !== undefined ? { description: cmd.description } : {}),
+		...(cmd.input !== undefined
+			? { input: cmd.input.hint !== undefined ? { hint: cmd.input.hint } : {} }
+			: {}),
+	}));
+}
+
+function normalizeDirectoryPath(dir: string): string {
+	const trimmed = dir.trim();
+	return path.resolve(trimmed || process.cwd());
+}
+
+function computeMcpServersFingerprint(mcpServers: readonly AcpMcpServerSpec[]): string {
+	if (mcpServers.length === 0) return "";
+	return mcpServers
+		.map(spec => {
+			if (spec.type === "http") {
+				return `http:${spec.name}:${spec.url}`;
+			}
+			const argsKey = spec.args ? JSON.stringify(spec.args) : "";
+			return `stdio:${spec.name}:${spec.command}:${argsKey}`;
+		})
+		.sort()
+		.join("\0");
+}
+
+function computeExtraDirectoriesFingerprint(
+	extraDirectories: readonly string[] | undefined,
+	baseCwd: string,
+): string {
+	if (!extraDirectories || extraDirectories.length === 0) return "";
+	const resolved = new Set<string>();
+	for (const dir of extraDirectories) {
+		const trimmed = dir.trim();
+		if (!trimmed) continue;
+		resolved.add(path.resolve(baseCwd, trimmed));
+	}
+	if (resolved.size === 0) return "";
+	return Array.from(resolved).sort().join("\0");
+}
+
+function appendAccumulatedToolText(
+	prev: string | undefined,
+	next: string | undefined,
+	separator: string,
+): string | undefined {
+	if (next === undefined || next.length === 0) return prev;
+	if (prev === undefined || prev.length === 0) {
+		return next.length > MAX_ACCUMULATED_TOOL_TEXT_CHARS
+			? next.slice(0, MAX_ACCUMULATED_TOOL_TEXT_CHARS)
+			: next;
+	}
+	if (next === prev) return prev;
+	let combined: string;
+	if (next.startsWith(prev)) {
+		combined = next;
+	} else if (separator === "\n" && (prev.endsWith("\n") || next.startsWith("\n"))) {
+		combined = `${prev}${next}`;
+	} else {
+		combined = `${prev}${separator}${next}`;
+	}
+	if (combined.length > MAX_ACCUMULATED_TOOL_TEXT_CHARS) {
+		return combined.slice(0, MAX_ACCUMULATED_TOOL_TEXT_CHARS);
+	}
+	return combined;
+}
+
+function mergeToolLocations(
+	prev: readonly { path: string; line?: number }[] | undefined,
+	next: readonly { path: string; line?: number }[] | undefined,
+): Array<{ path: string; line?: number }> | undefined {
+	if (!prev?.length && !next?.length) return undefined;
+	const merged: Array<{ path: string; line?: number }> = [];
+	const seen = new Set<string>();
+	for (const loc of [...(prev ?? []), ...(next ?? [])]) {
+		const key = `${loc.path}\0${loc.line ?? ""}`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			merged.push(loc.line !== undefined ? { path: loc.path, line: loc.line } : { path: loc.path });
+		}
+	}
+	return merged.length > 0 ? merged : undefined;
+}
+
+function formatRawToolOutput(rawOutput: unknown): string | undefined {
+	if (rawOutput === undefined || rawOutput === null) return undefined;
+	if (typeof rawOutput === "string") {
+		return rawOutput.length > 0 ? rawOutput : undefined;
+	}
+	if (typeof rawOutput === "number" || typeof rawOutput === "boolean") {
+		return String(rawOutput);
+	}
+	try {
+		const serialized = JSON.stringify(rawOutput);
+		if (!serialized || serialized === "{}" || serialized === "[]") {
+			return undefined;
+		}
+		return serialized.length > MAX_ACCUMULATED_TOOL_TEXT_CHARS
+			? serialized.slice(0, MAX_ACCUMULATED_TOOL_TEXT_CHARS)
+			: serialized;
+	} catch {
+		return undefined;
+	}
+}
+
+function formatWorkingToolStatus(title: string | undefined, toolKind: string | undefined): string {
+	const raw = (title ?? "").trim() || (toolKind ?? "").trim() || "tool";
+	const clean = redactSecrets(raw).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+	const clipped = clean.length > 72 ? `${clean.slice(0, 71)}…` : clean;
+	return `Running ${clipped || "tool"}…`;
+}
+
+function pickLowestEffort(efforts: readonly Effort[] | undefined): Effort | undefined {
+	if (!efforts || efforts.length === 0) return undefined;
+	for (const candidate of EFFORT_ORDER) {
+		if (efforts.includes(candidate)) return candidate;
+	}
+	return efforts[0];
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise<void>(resolve => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			resolve();
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, Math.max(0, ms));
+		timer.unref?.();
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 function isTerminalNativeToolStatus(status?: string): boolean {
@@ -674,6 +887,10 @@ export class AntigravityEngine {
 	readonly #onPermissionRequest: AntigravityEngineOptions["onPermissionRequest"];
 	readonly #onElicitationRequest: AntigravityEngineOptions["onElicitationRequest"];
 	readonly #onNotice: AntigravityEngineOptions["onNotice"];
+	readonly #onSessionTitle: AntigravityEngineOptions["onSessionTitle"];
+	readonly #onPlanUpdate: AntigravityEngineOptions["onPlanUpdate"];
+	readonly #onWorkingStatus: AntigravityEngineOptions["onWorkingStatus"];
+	readonly #onAvailableCommands: AntigravityEngineOptions["onAvailableCommands"];
 
 	/** Active/parked turn states keyed by `ompSessionId` (concurrent subagent safe). */
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
@@ -685,8 +902,10 @@ export class AntigravityEngine {
 	readonly #mcpBridges = new Map<string, EngineMcpBridge>();
 	/** Guards idempotent `bridge.stop()` across cleanup and shutdown paths. */
 	readonly #stoppedBridges = new WeakSet<EngineMcpBridge>();
-	/** Last 401 mid-flight retry timestamp per session (1x per 5m guard). */
+	/** Last 401 mid-flight retry timestamp per session (1x per 5m guard, TTL-pruned & bounded). */
 	readonly #authRetryTimestamps = new Map<string, number>();
+	/** Latest ACP `available_commands_update` list per session (LRU-ordered, bounded). */
+	readonly #availableCommands = new Map<string, AcpAvailableCommand[]>();
 
 	constructor(options: AntigravityEngineOptions) {
 		this.#providerId = options.providerId;
@@ -706,6 +925,10 @@ export class AntigravityEngine {
 		this.#onPermissionRequest = options.onPermissionRequest;
 		this.#onElicitationRequest = options.onElicitationRequest;
 		this.#onNotice = options.onNotice;
+		this.#onSessionTitle = options.onSessionTitle;
+		this.#onPlanUpdate = options.onPlanUpdate;
+		this.#onWorkingStatus = options.onWorkingStatus;
+		this.#onAvailableCommands = options.onAvailableCommands;
 	}
 
 	get providerId(): string {
@@ -734,6 +957,178 @@ export class AntigravityEngine {
 
 	setSilenceWarningMs(ms: number): void {
 		this.#silenceWarningMs = Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : 0;
+	}
+
+	getActiveConversationId(sessionId: string): string | undefined {
+		const trimmed = sessionId.trim();
+		if (!trimmed) return undefined;
+		const active = this.#activeTurns.get(trimmed);
+		if (active) return active.agySessionId;
+		const live = this.#liveSessions.get(trimmed);
+		if (live) return live.agySessionId;
+		return undefined;
+	}
+
+	getActiveMode(sessionId: string): AgyCanonicalSessionMode | undefined {
+		const trimmed = sessionId.trim();
+		if (!trimmed) return undefined;
+		const active = this.#activeTurns.get(trimmed);
+		if (active?.effectiveMode) {
+			return normalizeAgyModeId(active.effectiveMode);
+		}
+		const live = this.#liveSessions.get(trimmed);
+		if (live) {
+			return normalizeAgyModeId(live.mode ?? live.sessionInfo.modes?.currentModeId);
+		}
+		return undefined;
+	}
+
+	getAvailableCommands(sessionId?: string): AcpAvailableCommand[] {
+		const trimmed = sessionId?.trim();
+		if (trimmed) {
+			const cached = this.#availableCommands.get(trimmed);
+			if (cached && cached.length > 0) {
+				return cloneAvailableCommands(cached);
+			}
+			const active = this.#activeTurns.get(trimmed);
+			const live = this.#liveSessions.get(trimmed);
+			const agySessionId = active?.agySessionId ?? live?.agySessionId;
+			const profileId = active?.profile.id ?? live?.profileId;
+			if (agySessionId) {
+				const pooled = this.#hostPool.getAvailableCommands?.(agySessionId, profileId);
+				if (pooled && pooled.length > 0) {
+					this.#cacheAvailableCommands(trimmed, pooled);
+					return cloneAvailableCommands(pooled);
+				}
+			}
+			const direct = this.#hostPool.getAvailableCommands?.(trimmed);
+			if (direct && direct.length > 0) {
+				return cloneAvailableCommands(direct);
+			}
+			return [];
+		}
+
+		// When omitted, return the most recently seen non-empty command list across sessions.
+		let latest: AcpAvailableCommand[] | undefined;
+		for (const cmds of this.#availableCommands.values()) {
+			if (cmds.length > 0) {
+				latest = cmds;
+			}
+		}
+		if (latest) {
+			return cloneAvailableCommands(latest);
+		}
+
+		for (const [key, active] of this.#activeTurns.entries()) {
+			const pooled = this.#hostPool.getAvailableCommands?.(active.agySessionId, active.profile.id);
+			if (pooled && pooled.length > 0) {
+				this.#cacheAvailableCommands(key, pooled);
+				return cloneAvailableCommands(pooled);
+			}
+		}
+		for (const [key, live] of this.#liveSessions.entries()) {
+			const pooled = this.#hostPool.getAvailableCommands?.(live.agySessionId, live.profileId);
+			if (pooled && pooled.length > 0) {
+				this.#cacheAvailableCommands(key, pooled);
+				return cloneAvailableCommands(pooled);
+			}
+		}
+		return [];
+	}
+
+	async closeSession(sessionId: string, timeoutMs = SESSION_CLOSE_TIMEOUT_MS): Promise<void> {
+		const sessionKey = sessionId.trim();
+		if (!sessionKey) return;
+		const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.trunc(timeoutMs) : SESSION_CLOSE_TIMEOUT_MS);
+
+		const targetsToClose = new Map<string, { client: EngineAcpClient; agySessionId: string }>();
+		const cleanupTasks: Promise<void>[] = [];
+
+		const active = this.#activeTurns.get(sessionKey);
+		if (active) {
+			this.#activeTurns.delete(sessionKey);
+			active.aborted = true;
+			this.#stopSteeringLoop(active);
+			this.#emitWorkingStatus(active, undefined);
+			if (!active.turnAbort.signal.aborted) {
+				active.turnAbort.abort();
+			}
+			active.timer.dispose();
+			active.detachStepAbort?.();
+			active.detachStepAbort = undefined;
+			active.unbindSession();
+			active.hasBackgroundDelegation = false;
+			active.backgroundSilenceTicks = 0;
+
+			const closeErr: ClassifiedError = {
+				kind: "aborted",
+				status: 499,
+				code: "SESSION_CLOSED",
+				message: "Antigravity session closed.",
+				retryable: false,
+				rotatable: false,
+			};
+			for (const call of active.pendingMcpCalls.values()) {
+				call.resolve({ text: closeErr.message, isError: true });
+			}
+			active.pendingMcpCalls.clear();
+			active.queuedMcpCalls.length = 0;
+
+			if (!active.settled) {
+				this.#recordTurnErrorOnce(active, closeErr);
+				if (!active.leaseReleased) {
+					cleanupTasks.push(active.lease.client.sessionCancel(active.agySessionId).catch(() => {}));
+				}
+			}
+			if (active.writer && !active.writer.finished) {
+				active.writer.fail(closeErr, true, this.#buildPayload(active));
+			}
+			active.settled = true;
+			if (active.lease.client.alive) {
+				targetsToClose.set(active.agySessionId, {
+					client: active.lease.client,
+					agySessionId: active.agySessionId,
+				});
+			}
+			this.#releaseLeaseOnce(active);
+			active.releaseInFlight();
+			active.stepGate.resolve("settled");
+		}
+
+		const live = this.#liveSessions.get(sessionKey);
+		if (live) {
+			this.#liveSessions.delete(sessionKey);
+			if (live.client.alive) {
+				targetsToClose.set(live.agySessionId, {
+					client: live.client,
+					agySessionId: live.agySessionId,
+				});
+			}
+		}
+
+		this.#availableCommands.delete(sessionKey);
+		this.#authRetryTimestamps.delete(sessionKey);
+
+		const bridge = this.#mcpBridges.get(sessionKey);
+		if (bridge) {
+			cleanupTasks.push(this.#stopAndRemoveEphemeralBridge(sessionKey, bridge));
+		}
+
+		for (const target of targetsToClose.values()) {
+			cleanupTasks.push(
+				target.client.sessionClose(target.agySessionId).catch(err => {
+					this.#logger?.debug("Best-effort ACP session/close failed during closeSession", {
+						sessionId: sessionKey,
+						agySessionId: target.agySessionId,
+						error: err instanceof Error ? redactSecrets(err.message) : String(err),
+					});
+				}),
+			);
+		}
+
+		if (cleanupTasks.length > 0) {
+			await raceWithTimeout(Promise.allSettled(cleanupTasks), boundedTimeoutMs);
+		}
 	}
 
 	streamSimple(
@@ -767,6 +1162,7 @@ export class AntigravityEngine {
 
 	async shutdown(): Promise<void> {
 		const cancelTasks: Promise<void>[] = [];
+		const closeTargets = new Map<string, { client: EngineAcpClient; agySessionId: string }>();
 		const shutdownErr: ClassifiedError = {
 			kind: "aborted",
 			status: 499,
@@ -778,12 +1174,16 @@ export class AntigravityEngine {
 
 		for (const state of this.#activeTurns.values()) {
 			state.aborted = true;
+			this.#stopSteeringLoop(state);
+			this.#emitWorkingStatus(state, undefined);
 			if (!state.turnAbort.signal.aborted) {
 				state.turnAbort.abort();
 			}
 			state.timer.dispose();
 			state.detachStepAbort?.();
 			state.unbindSession();
+			state.hasBackgroundDelegation = false;
+			state.backgroundSilenceTicks = 0;
 			for (const call of state.pendingMcpCalls.values()) {
 				call.resolve({ text: "Antigravity engine shutting down.", isError: true });
 			}
@@ -793,6 +1193,12 @@ export class AntigravityEngine {
 				this.#recordTurnErrorOnce(state, shutdownErr);
 				cancelTasks.push(state.lease.client.sessionCancel(state.agySessionId).catch(() => {}));
 			}
+			if (state.lease.client.alive) {
+				closeTargets.set(state.agySessionId, {
+					client: state.lease.client,
+					agySessionId: state.agySessionId,
+				});
+			}
 			if (state.writer && !state.writer.finished) {
 				state.writer.fail(shutdownErr, true);
 			}
@@ -801,9 +1207,25 @@ export class AntigravityEngine {
 			state.releaseInFlight();
 			state.stepGate.resolve("settled");
 		}
+		for (const live of this.#liveSessions.values()) {
+			if (live.client.alive && !closeTargets.has(live.agySessionId)) {
+				closeTargets.set(live.agySessionId, {
+					client: live.client,
+					agySessionId: live.agySessionId,
+				});
+			}
+		}
+
 		this.#activeTurns.clear();
 		this.#inFlightTurns.clear();
 		this.#liveSessions.clear();
+		this.#availableCommands.clear();
+		this.#authRetryTimestamps.clear();
+
+		const closeTasks: Promise<void>[] = [];
+		for (const target of closeTargets.values()) {
+			closeTasks.push(target.client.sessionClose(target.agySessionId).catch(() => {}));
+		}
 
 		const bridgeStops: Promise<void>[] = [];
 		for (const bridge of this.#mcpBridges.values()) {
@@ -818,18 +1240,48 @@ export class AntigravityEngine {
 			cancelTasks.length > 0
 				? raceWithTimeout(Promise.allSettled(cancelTasks), SHUTDOWN_CANCEL_TIMEOUT_MS)
 				: Promise.resolve();
+		const boundedCloses =
+			closeTasks.length > 0
+				? raceWithTimeout(Promise.allSettled(closeTasks), SHUTDOWN_CLOSE_TIMEOUT_MS)
+				: Promise.resolve();
 		const boundedBridges =
 			bridgeStops.length > 0
 				? raceWithTimeout(Promise.allSettled(bridgeStops), SHUTDOWN_CANCEL_TIMEOUT_MS)
 				: Promise.resolve();
 
-		await Promise.allSettled([boundedCancels, boundedBridges]);
+		await Promise.allSettled([boundedCancels, boundedCloses, boundedBridges]);
 		await this.#hostPool.shutdownAll(SHUTDOWN_HOST_POOL_TIMEOUT_MS);
 	}
 
 	// ============================================================================
 	// Core Turn Orchestration
 	// ============================================================================
+
+	#resolveModelSpecForTurn(model: OmpModel, options?: SimpleStreamOptions): ResolvedAgyModelSpec {
+		const wantsMinimalEffort = Boolean(
+			options?.disableReasoning || options?.forceReasoningOff || options?.minimizeEffort,
+		);
+		if (wantsMinimalEffort) {
+			const catalogModel = this.#modelCatalog.getModel?.(model.id);
+			const isNonReasoning =
+				catalogModel?.reasoning === false || (catalogModel === undefined && model.reasoning === false);
+			if (isNonReasoning) {
+				return this.#modelCatalog.resolveForTurn(model.id, undefined, {
+					disableReasoning: options?.disableReasoning,
+					forceReasoningOff: options?.forceReasoningOff,
+				});
+			}
+			const lowestEffort =
+				pickLowestEffort(catalogModel?.thinking?.efforts) ??
+				pickLowestEffort(model.thinking?.efforts) ??
+				"low";
+			return this.#modelCatalog.resolveForTurn(model.id, lowestEffort);
+		}
+		return this.#modelCatalog.resolveForTurn(model.id, options?.reasoning, {
+			disableReasoning: options?.disableReasoning,
+			forceReasoningOff: options?.forceReasoningOff,
+		});
+	}
 
 	async #runStream(
 		stream: AssistantMessageEventStream,
@@ -840,10 +1292,7 @@ export class AntigravityEngine {
 		options?: SimpleStreamOptions,
 	): Promise<void> {
 		const signal = options?.signal;
-		const modelSpec = this.#modelCatalog.resolveForTurn(model.id, options?.reasoning, {
-			disableReasoning: options?.disableReasoning,
-			forceReasoningOff: options?.forceReasoningOff,
-		});
+		const modelSpec = this.#resolveModelSpecForTurn(model, options);
 
 		// 1. Immediate pre-aborted check.
 		if (signal?.aborted) {
@@ -920,6 +1369,7 @@ export class AntigravityEngine {
 						trailingResults,
 						releaseInFlight,
 						signal,
+						options?.liveSteering,
 					);
 					return;
 				}
@@ -949,7 +1399,7 @@ export class AntigravityEngine {
 
 			// 5. Restore sticky profile binding from durable SessionStore (survives omp -c restarts).
 			// Ephemeral (`!options.sessionId`) and OMP side-query (`:side:`) sessions stay in-memory only.
-			const cwd = options?.cwd ?? process.cwd();
+			const cwd = normalizeDirectoryPath(options?.cwd ?? process.cwd());
 			const isPersistentSession = !isEphemeral && !isTransientSessionId(sessionKey);
 			const persistedBinding = isPersistentSession ? this.#sessionStore.get(sessionKey) : undefined;
 			if (persistedBinding) {
@@ -1026,7 +1476,9 @@ export class AntigravityEngine {
 			releaseInFlight,
 		} = params;
 		const signal = options?.signal;
-		const desiredMode: AgySessionMode | undefined = options?.sessionMode ?? options?.approvalMode;
+		const isSubagent = Boolean(options?.taskDepth && options.taskDepth > 0);
+		const rawDesiredMode = options?.sessionMode ?? options?.approvalMode;
+		const desiredMode: AgyCanonicalSessionMode | undefined = normalizeAgyModeId(rawDesiredMode);
 
 		let currentRoute = params.initialRoute;
 		let overflowHops = 0;
@@ -1041,6 +1493,7 @@ export class AntigravityEngine {
 			model,
 			stepDisplay: this.#stepDisplay,
 			billingClass: currentRoute.profile.billingClass,
+			meteredRateCard: getMeteredRateCard(modelSpec.baseId, currentRoute.profile.billingClass),
 			clock: this.#clock,
 		});
 
@@ -1105,13 +1558,14 @@ export class AntigravityEngine {
 					return;
 				}
 
-				// Refresh writer billingClass if we hopped to a different billing class BEFORE any output.
+				// Refresh writer billingClass & rate card if we hopped to a different billing class BEFORE any output.
 				if (!writer.started) {
 					writer = new StepWriter({
 						stream,
 						model,
 						stepDisplay: this.#stepDisplay,
 						billingClass: currentRoute.profile.billingClass,
+						meteredRateCard: getMeteredRateCard(modelSpec.baseId, currentRoute.profile.billingClass),
 						clock: this.#clock,
 					});
 				}
@@ -1143,15 +1597,31 @@ export class AntigravityEngine {
 								: undefined,
 					});
 
+					const providerStateKey = options?.providerSessionState
+						? this.#registerProviderSessionStateHandle(options.providerSessionState, sessionKey)
+						: undefined;
+
 					const builtPrompt = buildCompliantTurnPrompt({
 						context,
 						providerId: this.#providerId,
 						isResumedSession: opened.isResumedSession,
 						lastSyncedTurnHash: opened.isResumedSession ? persistedBinding?.lastSyncedTurnHash : undefined,
 						lastCompactionHash: opened.isResumedSession ? persistedBinding?.lastCompactionHash : undefined,
+						cwd,
+						autoExtractResourceLinks: true,
 					});
 
 					if (builtPrompt.blocks.length === 0) {
+						if (isEphemeral || isSubagent) {
+							const live = this.#liveSessions.get(sessionKey);
+							if (live && live.agySessionId === opened.sessionInfo.sessionId) {
+								this.#liveSessions.delete(sessionKey);
+							}
+							if (providerStateKey) {
+								options?.providerSessionState?.delete(providerStateKey);
+							}
+							void this.#closeAcpSessionBestEffort(lease.client, opened.sessionInfo.sessionId);
+						}
 						lease.release();
 						const emptyPromptErr: ClassifiedError = {
 							kind: "protocol_error",
@@ -1170,6 +1640,7 @@ export class AntigravityEngine {
 					const state = this.#createTurnState({
 						sessionKey,
 						isEphemeral,
+						isSubagent,
 						agySessionId: opened.sessionInfo.sessionId,
 						route: currentRoute,
 						modelSpec,
@@ -1182,47 +1653,47 @@ export class AntigravityEngine {
 						mcpBridge,
 						writer,
 						releaseInFlight,
+						providerSessionState: options?.providerSessionState,
+						providerStateKey,
 					});
 					activeState = state;
 					this.#activeTurns.set(sessionKey, state);
 
 					// Bind session callbacks right before session/prompt (ignores session/load history replay).
 					state.unbindSession = lease.bindSession(state.agySessionId, this.#createSessionHandlers(state));
+					this.#syncBufferedHostMetaAfterBind(state);
 					this.#attachStepAbort(state, signal);
 					if (state.aborted || state.settled) {
 						routeRecorded = state.routeOutcomeRecorded;
 						return;
 					}
 
+					const initialOutcome = Promise.withResolvers<
+						{ kind: "parked" } | { kind: "already_settled" } | { kind: "settled"; outcome: PromptOutcome }
+					>();
+
+					const onActivePromptSettled = (outcome: PromptOutcome): void => {
+						this.#stopSteeringLoop(state);
+						if (state.everParked) {
+							this.#handleDetachedPromptSettlement(state, outcome);
+						} else {
+							initialOutcome.resolve({ kind: "settled", outcome });
+						}
+					};
+
 					// Dispatch prompt with per-turn AbortSignal so cancelled/timed-out turns never leak RPCs!
+					const initialPromptRecord = state.activePromptRecord;
 					const promptPromise = lease.client.sessionPrompt({
 						sessionId: state.agySessionId,
 						prompt: builtPrompt.blocks,
 						signal: state.turnAbort.signal,
 					});
+					this.#attachPromptSettlement(state, initialPromptRecord, promptPromise, onActivePromptSettled);
 
-					const initialOutcome = Promise.withResolvers<
-						{ kind: "parked" } | { kind: "already_settled" } | { kind: "settled"; outcome: PromptOutcome }
-					>();
-
-					void promptPromise.then(
-						result => {
-							const outcome: PromptOutcome = { kind: "result", result };
-							if (state.everParked) {
-								this.#handleDetachedPromptSettlement(state, outcome);
-							} else {
-								initialOutcome.resolve({ kind: "settled", outcome });
-							}
-						},
-						error => {
-							const outcome: PromptOutcome = { kind: "error", error };
-							if (state.everParked) {
-								this.#handleDetachedPromptSettlement(state, outcome);
-							} else {
-								initialOutcome.resolve({ kind: "settled", outcome });
-							}
-						},
-					);
+					// Start mid-turn live steering handoff loop (`agy 1.5.22` ownership handoff) when provided.
+					if (options?.liveSteering) {
+						this.#startSteeringLoop(state, options.liveSteering, onActivePromptSettled);
+					}
 
 					void state.stepGate.promise.then(gate => {
 						if (gate === "parked") {
@@ -1276,15 +1747,18 @@ export class AntigravityEngine {
 					const classified = resolved.error;
 					const toolsStartedCount = state.startedToolIds.size;
 					const canSafelyRetry =
-						toolsStartedCount === 0 && !writer.hasVisibleOutput && !state.aborted && !signal?.aborted;
+						toolsStartedCount === 0 &&
+						state.steerAcceptedCount === 0 &&
+						!writer.hasVisibleOutput &&
+						!state.aborted &&
+						!signal?.aborted;
 
 					// 1. Bounded 1x mid-flight 401 retry per 5m per session ONLY when toolsStartedCount === 0!
 					if (classified.kind === "auth_required" && canSafelyRetry && !authRetriedThisTurn) {
 						const nowMs = this.#clock.now();
-						const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
-						if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
+						if (this.#canAttemptAuthRetry(sessionKey, nowMs)) {
 							authRetriedThisTurn = true;
-							this.#authRetryTimestamps.set(sessionKey, nowMs);
+							this.#recordAuthRetryTimestamp(sessionKey, nowMs);
 							this.#logger?.info("Attempting bounded 1x mid-flight ACP re-authentication", {
 								sessionId: sessionKey,
 								profileId: currentRoute.profile.id,
@@ -1389,10 +1863,9 @@ export class AntigravityEngine {
 					// Bounded 1x 401 retry even during sessionNew/sessionResume if no tools started!
 					if (classified.kind === "auth_required" && canRetryPrePrompt && !authRetriedThisTurn) {
 						const nowMs = this.#clock.now();
-						const lastRetry = this.#authRetryTimestamps.get(sessionKey) ?? Number.NEGATIVE_INFINITY;
-						if (nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS) {
+						if (this.#canAttemptAuthRetry(sessionKey, nowMs)) {
 							authRetriedThisTurn = true;
-							this.#authRetryTimestamps.set(sessionKey, nowMs);
+							this.#recordAuthRetryTimestamp(sessionKey, nowMs);
 							try {
 								const retryLease = await this.#hostPool.acquire({
 									profile: currentRoute.profile,
@@ -1474,7 +1947,7 @@ export class AntigravityEngine {
 					rotatable: false,
 				});
 			}
-			if (isEphemeral && mcpBridge && !handedOffToParked) {
+			if ((isEphemeral || isSubagent) && mcpBridge && !handedOffToParked) {
 				await this.#stopAndRemoveEphemeralBridge(sessionKey, mcpBridge);
 			}
 		}
@@ -1491,18 +1964,21 @@ export class AntigravityEngine {
 		toolResults: readonly ToolResultMessage[],
 		releaseInFlight: () => void,
 		signal?: AbortSignal,
+		liveSteering?: OmpLiveSteering,
 	): Promise<void> {
 		const writer = new StepWriter({
 			stream,
 			model,
 			stepDisplay: this.#stepDisplay,
 			billingClass: state.profile.billingClass,
+			meteredRateCard: getMeteredRateCard(state.modelSpec.baseId, state.profile.billingClass),
 			clock: this.#clock,
 		});
 
 		state.writer = writer;
 		state.releaseInFlight = releaseInFlight;
 		state.stepGate = Promise.withResolvers<"parked" | "settled">();
+		state.backgroundSilenceTicks = 0;
 		this.#attachStepAbort(state, signal);
 		if (state.aborted || state.settled) {
 			return;
@@ -1549,6 +2025,14 @@ export class AntigravityEngine {
 			}
 		}
 
+		// Resume mid-turn live steering watcher while this re-entered step is actively streaming.
+		if (liveSteering && !state.settled && !state.aborted && state.writer !== null) {
+			this.#startSteeringLoop(state, liveSteering, outcome => {
+				this.#stopSteeringLoop(state);
+				this.#handleDetachedPromptSettlement(state, outcome);
+			});
+		}
+
 		// Wait until this re-entered step either parks on another tool call or finishes!
 		await state.stepGate.promise;
 	}
@@ -1579,10 +2063,30 @@ export class AntigravityEngine {
 		this.#parkWithMcpToolCall(state, call);
 	}
 
+	#handleMcpToolCallCancelled(sessionKey: string, callId: string, reason?: string): void {
+		const state = this.#activeTurns.get(sessionKey);
+		if (!state || state.settled || state.aborted) return;
+
+		const removedPending = state.pendingMcpCalls.delete(callId);
+		const queuedIdx = state.queuedMcpCalls.findIndex(call => call.callId === callId);
+		if (queuedIdx >= 0) {
+			state.queuedMcpCalls.splice(queuedIdx, 1);
+		}
+		if (removedPending || queuedIdx >= 0) {
+			this.#logger?.debug("Cleaned up cancelled MCP tool call", {
+				sessionId: sessionKey,
+				callId,
+				reason: reason ? redactSecrets(reason) : undefined,
+			});
+		}
+	}
+
 	#parkWithMcpToolCall(state: ActiveTurnState, call: ParkedToolCall): void {
 		const writer = state.writer;
 		if (!writer || writer.finished) return;
 
+		this.#stopSteeringLoop(state);
+		this.#emitWorkingStatus(state, undefined);
 		call.startEarlyAckTimer?.();
 		this.#flushPendingNoticeBuffer(state);
 		state.everParked = true;
@@ -1652,6 +2156,10 @@ export class AntigravityEngine {
 		}
 		state.aborted = true;
 		state.settled = true;
+		this.#stopSteeringLoop(state);
+		this.#emitWorkingStatus(state, undefined);
+		state.hasBackgroundDelegation = false;
+		state.backgroundSilenceTicks = 0;
 		if (!state.turnAbort.signal.aborted) {
 			state.turnAbort.abort();
 		}
@@ -1681,8 +2189,20 @@ export class AntigravityEngine {
 				SHUTDOWN_CANCEL_TIMEOUT_MS,
 			);
 		}
+		if (state.isEphemeral || state.isSubagent) {
+			const live = this.#liveSessions.get(state.sessionKey);
+			if (live && live.agySessionId === state.agySessionId) {
+				this.#liveSessions.delete(state.sessionKey);
+			}
+			this.#availableCommands.delete(state.sessionKey);
+			this.#authRetryTimestamps.delete(state.sessionKey);
+			if (state.providerSessionState && state.providerStateKey) {
+				state.providerSessionState.delete(state.providerStateKey);
+			}
+			await this.#closeAcpSessionBestEffort(state.lease.client, state.agySessionId);
+		}
 		this.#releaseLeaseOnce(state);
-		if (state.isEphemeral && state.mcpBridge) {
+		if ((state.isEphemeral || state.isSubagent) && state.mcpBridge) {
 			await this.#stopAndRemoveEphemeralBridge(state.sessionKey, state.mcpBridge);
 		}
 		state.releaseInFlight();
@@ -1712,48 +2232,57 @@ export class AntigravityEngine {
 			sessionKey,
 			client,
 			profile,
-			cwd,
 			modelSpec,
-			desiredMode,
 			mcpServers,
 			extraDirectories,
 			persistedBinding,
 		} = params;
+		const normalizedCwd = normalizeDirectoryPath(params.cwd);
+		const normalizedDesiredMode = normalizeAgyModeId(params.desiredMode) ?? params.desiredMode;
+		const mcpFingerprint = computeMcpServersFingerprint(mcpServers);
+		const extraDirsFingerprint = computeExtraDirectoriesFingerprint(extraDirectories, normalizedCwd);
 
-		// 1. Check warm in-memory session on this exact alive client.
+		// 1. Check warm in-memory session on this exact alive client (matching normalized cwd,
+		//    MCP server URL/presence, and extraDirectories).
 		const cached = this.#liveSessions.get(sessionKey);
 		if (
 			cached &&
 			cached.client === client &&
 			client.alive &&
 			cached.profileId === profile.id &&
-			cached.cwd === cwd
+			cached.cwd === normalizedCwd &&
+			cached.mcpFingerprint === mcpFingerprint &&
+			cached.extraDirsFingerprint === extraDirsFingerprint
 		) {
+			const cachedNormalizedMode = normalizeAgyModeId(cached.mode) ?? cached.mode;
 			const needsConfigUpdate =
 				cached.modelSlug !== modelSpec.modelSlug ||
 				cached.effort !== modelSpec.effort ||
-				(desiredMode !== undefined && cached.mode !== desiredMode);
+				(normalizedDesiredMode !== undefined && cachedNormalizedMode !== normalizedDesiredMode);
 
-			let effectiveMode = cached.mode;
+			let effectiveMode: AgySessionMode | undefined = cachedNormalizedMode;
 			if (needsConfigUpdate) {
 				const applied = await this.#applyModelAndModeConfig(
 					client,
 					cached.sessionInfo,
 					modelSpec,
-					desiredMode,
+					normalizedDesiredMode,
 				);
 				cached.sessionInfo = {
 					...cached.sessionInfo,
 					configOptions: applied.configOptions.length > 0 ? applied.configOptions : cached.sessionInfo.configOptions,
 				};
+				if (applied.configOptions.length > 0) {
+					this.#modelCatalog.syncFromAcpConfigOptions?.(applied.configOptions);
+				}
 				cached.modelSlug = modelSpec.modelSlug;
 				cached.effort = modelSpec.effort;
 				if (applied.modeApplied) {
 					effectiveMode = applied.modeApplied as AgySessionMode;
 					cached.mode = effectiveMode;
-				} else if (desiredMode) {
-					effectiveMode = desiredMode;
-					cached.mode = desiredMode;
+				} else if (normalizedDesiredMode) {
+					effectiveMode = normalizedDesiredMode;
+					cached.mode = normalizedDesiredMode;
 				}
 			}
 
@@ -1764,15 +2293,25 @@ export class AntigravityEngine {
 			};
 		}
 
+		// Warm session invalidated (client/profile/cwd/mcpServers/extraDirectories changed): close abandoned session!
+		if (cached) {
+			this.#liveSessions.delete(sessionKey);
+			await this.#closeAcpSessionBestEffort(cached.client, cached.agySessionId);
+		}
+
 		// 2. Try resuming/loading durable binding from SessionStore (e.g. after omp -c or host restart).
 		let sessionInfo: AcpSessionInfo | undefined;
 		let isResumedSession = false;
 
-		if (persistedBinding && persistedBinding.profileId === profile.id && persistedBinding.cwd === cwd) {
+		if (
+			persistedBinding &&
+			persistedBinding.profileId === profile.id &&
+			normalizeDirectoryPath(persistedBinding.cwd) === normalizedCwd
+		) {
 			try {
 				sessionInfo = await client.sessionResume({
 					sessionId: persistedBinding.agyConversationId,
-					cwd,
+					cwd: normalizedCwd,
 					mcpServers,
 					additionalDirectories: extraDirectories,
 				});
@@ -1790,7 +2329,7 @@ export class AntigravityEngine {
 				try {
 					sessionInfo = await client.sessionLoad({
 						sessionId: persistedBinding.agyConversationId,
-						cwd,
+						cwd: normalizedCwd,
 						mcpServers,
 						additionalDirectories: extraDirectories,
 					});
@@ -1812,25 +2351,43 @@ export class AntigravityEngine {
 		// 3. Fallback to fresh session/new.
 		if (!sessionInfo) {
 			sessionInfo = await client.sessionNew({
-				cwd,
+				cwd: normalizedCwd,
 				mcpServers,
 				additionalDirectories: extraDirectories,
 			});
 			isResumedSession = false;
 		}
 
+		// Sync warm ACP configOptions into catalog to avoid redundant `agy models` LS spawns (#1884).
+		if (sessionInfo.configOptions && sessionInfo.configOptions.length > 0) {
+			this.#modelCatalog.syncFromAcpConfigOptions?.(sessionInfo.configOptions);
+		}
+
 		// 4. ALWAYS re-apply model, thought_level, and mode after session/new, session/resume, or session/load!
-		const applied = await this.#applyModelAndModeConfig(client, sessionInfo, modelSpec, desiredMode);
+		const applied = await this.#applyModelAndModeConfig(
+			client,
+			sessionInfo,
+			modelSpec,
+			normalizedDesiredMode,
+		);
 		const updatedSessionInfo: AcpSessionInfo = {
 			...sessionInfo,
 			configOptions: applied.configOptions.length > 0 ? applied.configOptions : sessionInfo.configOptions,
 		};
-		const effectiveMode = (applied.modeApplied as AgySessionMode | undefined) ?? desiredMode;
+		if (applied.configOptions.length > 0 && applied.configOptions !== sessionInfo.configOptions) {
+			this.#modelCatalog.syncFromAcpConfigOptions?.(applied.configOptions);
+		}
+		const effectiveMode: AgySessionMode | undefined =
+			(applied.modeApplied as AgySessionMode | undefined) ??
+			normalizedDesiredMode ??
+			normalizeAgyModeId(updatedSessionInfo.modes?.currentModeId);
 
 		this.#liveSessions.set(sessionKey, {
 			agySessionId: updatedSessionInfo.sessionId,
 			profileId: profile.id,
-			cwd,
+			cwd: normalizedCwd,
+			mcpFingerprint,
+			extraDirsFingerprint,
 			client,
 			sessionInfo: updatedSessionInfo,
 			modelSlug: modelSpec.modelSlug,
@@ -1881,6 +2438,7 @@ export class AntigravityEngine {
 		const bridge = this.#mcpBridgeFactory({
 			serverName: "omp-additive-tools",
 			onToolCall: call => this.#handleMcpToolCall(sessionKey, call),
+			onToolCallCancelled: (callId, reason) => this.#handleMcpToolCallCancelled(sessionKey, callId, reason),
 			logger: this.#logger,
 		});
 
@@ -1936,6 +2494,7 @@ export class AntigravityEngine {
 	#createTurnState(params: {
 		sessionKey: string;
 		isEphemeral: boolean;
+		isSubagent: boolean;
 		agySessionId: string;
 		route: RouteDecision;
 		modelSpec: ResolvedAgyModelSpec;
@@ -1948,10 +2507,18 @@ export class AntigravityEngine {
 		mcpBridge?: EngineMcpBridge;
 		writer: StepWriter;
 		releaseInFlight: () => void;
+		providerSessionState?: Map<string, unknown>;
+		providerStateKey?: string;
 	}): ActiveTurnState {
+		const initialPromptToken = Symbol("prompt-initial");
+		const initialPromptRecord: PromptTrackingRecord = {
+			token: initialPromptToken,
+			settled: false,
+		};
 		const state: ActiveTurnState = {
 			sessionKey: params.sessionKey,
 			isEphemeral: params.isEphemeral,
+			isSubagent: params.isSubagent,
 			agySessionId: params.agySessionId,
 			profile: params.route.profile,
 			profileHash: params.route.profileHash,
@@ -1969,6 +2536,9 @@ export class AntigravityEngine {
 			mcpBridge: params.mcpBridge,
 			turnAbort: new AbortController(),
 			releaseInFlight: params.releaseInFlight,
+			activePromptToken: initialPromptToken,
+			activePromptRecord: initialPromptRecord,
+			steerAcceptedCount: 0,
 			timer: new ParkPausableTimer({
 				silenceWarningMs: this.#silenceWarningMs,
 				inactivityTimeoutMs: this.#inactivityTimeoutMin > 0 ? this.#inactivityTimeoutMin * 60_000 : 0,
@@ -2040,6 +2610,10 @@ export class AntigravityEngine {
 			emittedMcpCallIds: new Set<string>(),
 			bufferedUpdates: [],
 			pendingNoticeBuffer: "",
+			availableCommandsEmitted: false,
+			sessionTitleEmitted: false,
+			providerSessionState: params.providerSessionState,
+			providerStateKey: params.providerStateKey,
 			everParked: false,
 			routeOutcomeRecorded: false,
 			settled: false,
@@ -2063,13 +2637,25 @@ export class AntigravityEngine {
 					}
 				}
 
+				// Session-level metadata updates apply immediately regardless of parked writer state.
+				if (
+					update.kind === "config_option_update" ||
+					update.kind === "current_mode_update" ||
+					update.kind === "session_info_update" ||
+					update.kind === "available_commands_update" ||
+					update.kind === "plan"
+				) {
+					this.#applySessionMetadataUpdate(state, update);
+					return;
+				}
+
 				if (state.writer === null) {
 					state.bufferedUpdates.push(update);
 					return;
 				}
 				this.#applySessionUpdate(state, update);
 			},
-			onPermissionRequest: async req => {
+			onPermissionRequest: async (req, reqOptions) => {
 				if (req.toolCall?.toolCallId) {
 					state.startedToolIds.add(req.toolCall.toolCallId);
 				} else {
@@ -2080,32 +2666,113 @@ export class AntigravityEngine {
 				}
 				state.timer.pause();
 				try {
-					return await this.#onPermissionRequest(req, {
-						sessionId: state.sessionKey,
-						profileId: state.profile.id,
-						approvalMode: state.approvalMode,
-					});
+					const effectiveSignal = reqOptions?.signal ?? state.turnAbort.signal;
+					return await this.#onPermissionRequest(
+						req,
+						{
+							sessionId: state.sessionKey,
+							profileId: state.profile.id,
+							approvalMode: state.approvalMode,
+						},
+						{ signal: effectiveSignal },
+					);
 				} finally {
 					state.timer.resume();
 					state.timer.touch();
 				}
 			},
-			onElicitationRequest: async req => {
+			onElicitationRequest: async (req, reqOptions) => {
 				if (!this.#onElicitationRequest) {
 					return { action: "decline" };
 				}
 				state.timer.pause();
 				try {
-					return await this.#onElicitationRequest(req, {
-						sessionId: state.sessionKey,
-						profileId: state.profile.id,
-					});
+					const effectiveSignal = reqOptions?.signal ?? state.turnAbort.signal;
+					return await this.#onElicitationRequest(
+						req,
+						{
+							sessionId: state.sessionKey,
+							profileId: state.profile.id,
+						},
+						{ signal: effectiveSignal },
+					);
 				} finally {
 					state.timer.resume();
 					state.timer.touch();
 				}
 			},
 		};
+	}
+
+	#applySessionMetadataUpdate(
+		state: ActiveTurnState,
+		update: Extract<
+			AcpSessionUpdate,
+			{
+				kind:
+					| "config_option_update"
+					| "current_mode_update"
+					| "session_info_update"
+					| "available_commands_update"
+					| "plan";
+			}
+		>,
+	): void {
+		switch (update.kind) {
+			case "config_option_update": {
+				const live = this.#liveSessions.get(state.sessionKey);
+				if (live && live.agySessionId === state.agySessionId) {
+					live.sessionInfo = {
+						...live.sessionInfo,
+						configOptions: update.configOptions,
+					};
+				}
+				if (update.configOptions.length > 0) {
+					this.#modelCatalog.syncFromAcpConfigOptions?.(update.configOptions);
+				}
+				return;
+			}
+			case "current_mode_update": {
+				const nextMode =
+					normalizeAgyModeId(update.currentModeId) ?? (update.currentModeId as AgySessionMode);
+				state.effectiveMode = nextMode;
+				const live = this.#liveSessions.get(state.sessionKey);
+				if (live && live.agySessionId === state.agySessionId) {
+					live.mode = nextMode;
+				}
+				return;
+			}
+			case "session_info_update": {
+				const trimmedTitle = update.title?.trim();
+				if (trimmedTitle) {
+					state.sessionTitleEmitted = true;
+					this.#safeInvokeSessionTitle(state, trimmedTitle);
+				}
+				return;
+			}
+			case "available_commands_update": {
+				const cloned = cloneAvailableCommands(update.commands);
+				this.#cacheAvailableCommands(state.sessionKey, cloned);
+				state.availableCommandsEmitted = true;
+				this.#safeInvokeAvailableCommands(state, cloned);
+				return;
+			}
+			case "plan": {
+				const entries = update.entries.map(entry => {
+					const maybePriority =
+						"priority" in entry && typeof (entry as { priority?: unknown }).priority === "string"
+							? (entry as { priority?: string }).priority
+							: undefined;
+					return {
+						content: entry.content,
+						status: entry.status ?? "pending",
+						...(maybePriority !== undefined ? { priority: maybePriority } : {}),
+					};
+				});
+				this.#safeInvokePlanUpdate(state, entries);
+				return;
+			}
+		}
 	}
 
 	#applySessionUpdate(state: ActiveTurnState, update: AcpSessionUpdate): void {
@@ -2115,10 +2782,13 @@ export class AntigravityEngine {
 		switch (update.kind) {
 			case "agent_thought_chunk": {
 				this.#flushPendingNoticeBuffer(state);
+				this.#emitWorkingStatus(state, "Thinking…");
 				writer.thinking(update.text);
 				return;
 			}
 			case "agent_message_chunk": {
+				state.hasBackgroundDelegation = false;
+				state.backgroundSilenceTicks = 0;
 				if (
 					state.startedToolIds.size === 0 &&
 					!writer.hasVisibleOutput &&
@@ -2128,6 +2798,7 @@ export class AntigravityEngine {
 					return;
 				}
 				this.#flushPendingNoticeBuffer(state);
+				this.#emitWorkingStatus(state, "Responding…");
 				writer.text(update.text);
 				return;
 			}
@@ -2147,6 +2818,10 @@ export class AntigravityEngine {
 				if (isTerminalNativeToolStatus(update.status)) {
 					rec.emitted = true;
 					writer.nativeToolStep(rec);
+					this.#refreshWorkingStatusAfterToolComplete(state);
+				} else {
+					writer.nativeToolProgress(rec);
+					this.#emitWorkingStatus(state, formatWorkingToolStatus(update.title, update.toolKind));
 				}
 				return;
 			}
@@ -2154,22 +2829,37 @@ export class AntigravityEngine {
 				this.#flushPendingNoticeBuffer(state);
 				state.startedToolIds.add(update.toolCallId);
 				const prev = state.nativeTools.get(update.toolCallId);
+				const accumulatedOutput = appendAccumulatedToolText(prev?.output, update.output, "\n");
+				const accumulatedDiff = appendAccumulatedToolText(prev?.diff, update.diff, "\n\n");
+				const formattedRawOutput =
+					update.rawOutput !== undefined ? formatRawToolOutput(update.rawOutput) : undefined;
+				const rawOutputFallback =
+					formattedRawOutput !== undefined ? formattedRawOutput : prev?.rawOutputFallback;
 				const merged: NativeToolRecord = {
 					toolCallId: update.toolCallId,
 					title: update.title ?? prev?.title ?? "tool",
 					toolKind: prev?.toolKind,
 					status: update.status ?? prev?.status,
 					rawInput: prev?.rawInput,
-					locations: update.locations ?? prev?.locations,
-					output: update.output ?? prev?.output,
-					diff: update.diff ?? prev?.diff,
+					locations: mergeToolLocations(prev?.locations, update.locations),
+					output: accumulatedOutput,
+					diff: accumulatedDiff,
+					rawOutputFallback,
 					emitted: prev?.emitted ?? false,
 				};
 				state.nativeTools.set(update.toolCallId, merged);
 
-				if (isTerminalNativeToolStatus(merged.status) && !merged.emitted) {
-					merged.emitted = true;
-					writer.nativeToolStep(merged);
+				if (isTerminalNativeToolStatus(merged.status)) {
+					if (!merged.emitted) {
+						merged.emitted = true;
+						writer.nativeToolStep({
+							...merged,
+							output: merged.output ?? merged.rawOutputFallback,
+						});
+					}
+					this.#refreshWorkingStatusAfterToolComplete(state);
+				} else if (update.title) {
+					this.#emitWorkingStatus(state, formatWorkingToolStatus(merged.title, merged.toolKind));
 				}
 				return;
 			}
@@ -2178,26 +2868,14 @@ export class AntigravityEngine {
 				writer.usage(update.used);
 				return;
 			}
-			case "config_option_update": {
-				const live = this.#liveSessions.get(state.sessionKey);
-				if (live && live.agySessionId === state.agySessionId) {
-					live.sessionInfo = {
-						...live.sessionInfo,
-						configOptions: update.configOptions,
-					};
-				}
+			case "config_option_update":
+			case "current_mode_update":
+			case "session_info_update":
+			case "available_commands_update":
+			case "plan": {
+				this.#applySessionMetadataUpdate(state, update);
 				return;
 			}
-			case "current_mode_update": {
-				const nextMode = update.currentModeId as AgySessionMode;
-				state.effectiveMode = nextMode;
-				const live = this.#liveSessions.get(state.sessionKey);
-				if (live && live.agySessionId === state.agySessionId) {
-					live.mode = nextMode;
-				}
-				return;
-			}
-			case "plan":
 			case "unknown":
 				return;
 		}
@@ -2211,6 +2889,8 @@ export class AntigravityEngine {
 		const onAbort = (): void => {
 			if (state.settled || state.aborted) return;
 			state.aborted = true;
+			this.#stopSteeringLoop(state);
+			this.#emitWorkingStatus(state, undefined);
 			if (!state.turnAbort.signal.aborted) {
 				state.turnAbort.abort();
 			}
@@ -2244,6 +2924,8 @@ export class AntigravityEngine {
 
 	#handleInactivityTimeout(state: ActiveTurnState, elapsedMs: number): void {
 		if (state.settled || state.aborted) return;
+		this.#stopSteeringLoop(state);
+		this.#emitWorkingStatus(state, undefined);
 		if (!state.turnAbort.signal.aborted) {
 			state.turnAbort.abort();
 		}
@@ -2393,27 +3075,455 @@ export class AntigravityEngine {
 		state: ActiveTurnState,
 		options?: { keepLiveSession?: boolean; keepTurnSlot?: boolean },
 	): void {
+		this.#stopSteeringLoop(state);
+		this.#emitWorkingStatus(state, undefined);
+		state.hasBackgroundDelegation = false;
+		state.backgroundSilenceTicks = 0;
+
 		if (this.#activeTurns.get(state.sessionKey) === state) {
 			this.#activeTurns.delete(state.sessionKey);
 		}
-		if (!options?.keepLiveSession) {
+		const isFinishedSubagent = state.isSubagent && !options?.keepTurnSlot;
+		const shouldKeepLive =
+			Boolean(options?.keepLiveSession) && !state.isEphemeral && !isFinishedSubagent;
+
+		let shouldCloseAcpSession = state.isEphemeral && !shouldKeepLive;
+		if (!shouldKeepLive) {
 			const live = this.#liveSessions.get(state.sessionKey);
 			if (live && live.agySessionId === state.agySessionId) {
 				this.#liveSessions.delete(state.sessionKey);
+				shouldCloseAcpSession = true;
+			}
+			if (isFinishedSubagent) {
+				shouldCloseAcpSession = true;
 			}
 		}
+
+		if (!options?.keepTurnSlot && (state.isEphemeral || state.isSubagent)) {
+			this.#availableCommands.delete(state.sessionKey);
+			this.#authRetryTimestamps.delete(state.sessionKey);
+			if (state.providerSessionState && state.providerStateKey) {
+				state.providerSessionState.delete(state.providerStateKey);
+			}
+		}
+
+		if (shouldCloseAcpSession) {
+			void this.#closeAcpSessionBestEffort(state.lease.client, state.agySessionId);
+		}
+
 		state.timer.dispose();
 		state.detachStepAbort?.();
 		state.detachStepAbort = undefined;
 		state.unbindSession();
 		this.#releaseLeaseOnce(state);
 		if (!options?.keepTurnSlot) {
-			if (state.isEphemeral && state.mcpBridge) {
+			if ((state.isEphemeral || state.isSubagent) && state.mcpBridge) {
 				void this.#stopAndRemoveEphemeralBridge(state.sessionKey, state.mcpBridge);
 			}
 			state.releaseInFlight();
 		}
 		state.stepGate.resolve("settled");
+	}
+
+	// ============================================================================
+	// Mid-Turn Live Steering Handoff, Telemetry & Lifecycle Helpers
+	// ============================================================================
+
+	#attachPromptSettlement(
+		state: ActiveTurnState,
+		record: PromptTrackingRecord,
+		promise: Promise<AcpPromptResult>,
+		onActivePromptSettled: (outcome: PromptOutcome) => void,
+	): void {
+		void promise.then(
+			result => {
+				const outcome: PromptOutcome = { kind: "result", result };
+				record.settled = true;
+				record.outcome = outcome;
+				if (state.activePromptToken !== record.token) {
+					// Handed off to a successor steering prompt (e.g. id1's immediate empty-usage end_turn):
+					// ignore so the OMP stream stays open and keeps streaming until the latest prompt settles.
+					this.#logger?.debug("Ignoring superseded ACP prompt settlement after steering handoff", {
+						sessionId: state.sessionKey,
+						agySessionId: state.agySessionId,
+						stopReason: result.stopReason,
+					});
+					return;
+				}
+				onActivePromptSettled(outcome);
+			},
+			error => {
+				const outcome: PromptOutcome = { kind: "error", error };
+				record.settled = true;
+				record.outcome = outcome;
+				if (state.activePromptToken !== record.token) {
+					this.#logger?.debug("Ignoring superseded ACP prompt error after steering handoff", {
+						sessionId: state.sessionKey,
+						agySessionId: state.agySessionId,
+						error: error instanceof Error ? redactSecrets(error.message) : String(error),
+					});
+					return;
+				}
+				onActivePromptSettled(outcome);
+			},
+		);
+	}
+
+	#startSteeringLoop(
+		state: ActiveTurnState,
+		liveSteering: OmpLiveSteering,
+		onActivePromptSettled: (outcome: PromptOutcome) => void,
+	): void {
+		this.#stopSteeringLoop(state);
+		const loopAbort = new AbortController();
+		state.steerLoopAbort = loopAbort;
+		const steerSignal = loopAbort.signal;
+
+		const run = async (): Promise<void> => {
+			try {
+				while (!steerSignal.aborted && !state.settled && !state.aborted && state.writer !== null) {
+					await liveSteering.wait(steerSignal);
+					if (steerSignal.aborted || state.settled || state.aborted || state.writer === null) {
+						return;
+					}
+
+					const claimed = await liveSteering.claim(steerSignal);
+					if (!claimed) {
+						if (steerSignal.aborted || state.settled || state.aborted || state.writer === null) {
+							return;
+						}
+						await sleepAbortable(STEER_EMPTY_CLAIM_BACKOFF_MS, steerSignal);
+						continue;
+					}
+
+					if (steerSignal.aborted || state.settled || state.aborted || state.writer === null) {
+						claimed.reject();
+						return;
+					}
+
+					const steerBlocks = this.#buildSteerPromptBlocks(claimed.messages, state.cwd);
+					if (steerBlocks.length === 0) {
+						claimed.reject();
+						return;
+					}
+
+					const prevRecord = state.activePromptRecord;
+					const nextRecord: PromptTrackingRecord = {
+						token: Symbol("prompt-steer"),
+						settled: false,
+					};
+
+					let steerPromise: Promise<AcpPromptResult>;
+					try {
+						// Transfer ownership BEFORE invoking sessionPrompt so an immediate/synchronous
+						// id1 handoff settlement is always ignored cleanly.
+						state.activePromptToken = nextRecord.token;
+						state.activePromptRecord = nextRecord;
+						steerPromise = state.lease.client.sessionPrompt({
+							sessionId: state.agySessionId,
+							prompt: steerBlocks,
+							signal: state.turnAbort.signal,
+						});
+					} catch (dispatchErr) {
+						this.#logger?.warn("Mid-turn live steering dispatch threw; deferring to turn boundary", {
+							sessionId: state.sessionKey,
+							error: dispatchErr instanceof Error ? redactSecrets(dispatchErr.message) : String(dispatchErr),
+						});
+						if (state.activePromptToken === nextRecord.token) {
+							state.activePromptToken = prevRecord.token;
+							state.activePromptRecord = prevRecord;
+						}
+						claimed.reject();
+						if (prevRecord.settled && prevRecord.outcome && !state.settled && !state.aborted) {
+							onActivePromptSettled(prevRecord.outcome);
+						}
+						return;
+					}
+
+					// Yield one event-loop turn so any immediate async rejection through nested
+					// async wrappers (e.g. `sessionPrompt` -> RPC/transport reject) calls
+					// `claimed.reject()` cleanly for turn-boundary fallback rather than `accept()`.
+					let immediateError: unknown;
+					let rejectedImmediately = false;
+					const probed = steerPromise.then(
+						() => "ok" as const,
+						err => {
+							immediateError = err;
+							rejectedImmediately = true;
+							return "err" as const;
+						},
+					);
+					const probeResult = await Promise.race([
+						probed,
+						sleepAbortable(0, steerSignal).then(() => "pending" as const),
+					]);
+
+					if (probeResult === "err" || rejectedImmediately) {
+						this.#logger?.warn("Mid-turn live steering dispatch failed; deferring to turn boundary", {
+							sessionId: state.sessionKey,
+							error:
+								immediateError instanceof Error
+									? redactSecrets(immediateError.message)
+									: String(immediateError),
+						});
+						if (state.activePromptToken === nextRecord.token) {
+							state.activePromptToken = prevRecord.token;
+							state.activePromptRecord = prevRecord;
+						}
+						claimed.reject();
+						if (prevRecord.settled && prevRecord.outcome && !state.settled && !state.aborted) {
+							onActivePromptSettled(prevRecord.outcome);
+						}
+						return;
+					}
+
+					if (state.settled || state.aborted) {
+						void steerPromise.catch(() => {});
+						claimed.reject();
+						return;
+					}
+
+					state.steerAcceptedCount += 1;
+					state.hasBackgroundDelegation = false;
+					state.backgroundSilenceTicks = 0;
+					state.timer.touch();
+					claimed.accept();
+
+					this.#attachPromptSettlement(state, nextRecord, steerPromise, onActivePromptSettled);
+				}
+			} catch (err) {
+				if (!steerSignal.aborted && !state.settled && !state.aborted) {
+					this.#logger?.warn("Live steering watcher exited with error", {
+						sessionId: state.sessionKey,
+						error: err instanceof Error ? redactSecrets(err.message) : String(err),
+					});
+				}
+			}
+		};
+
+		void run();
+	}
+
+	#stopSteeringLoop(state: ActiveTurnState): void {
+		const abort = state.steerLoopAbort;
+		if (!abort) return;
+		state.steerLoopAbort = undefined;
+		if (!abort.signal.aborted) {
+			abort.abort();
+		}
+	}
+
+	#buildSteerPromptBlocks(messages: readonly UserMessage[], cwd: string): AcpPromptContentBlock[] {
+		if (messages.length === 0) return [];
+		const parts: UserContentBlock[] = [];
+		for (const msg of messages) {
+			if (typeof msg.content === "string") {
+				if (msg.content.length > 0) {
+					parts.push({ type: "text", text: msg.content });
+				}
+			} else {
+				for (const block of msg.content) {
+					if (block.type === "text" && block.text.length > 0) {
+						parts.push({ type: "text", text: block.text });
+					} else if (block.type === "image") {
+						parts.push({ type: "image", data: block.data, mimeType: block.mimeType });
+					}
+				}
+			}
+		}
+		if (parts.length === 0) return [];
+
+		// Strictly ToS §6 compliant: zero systemPrompt, verbatim user text/images, 3 MiB & 144 KiB caps enforced.
+		const built = buildCompliantTurnPrompt({
+			context: {
+				messages: [{ role: "user", content: parts }],
+			},
+			providerId: this.#providerId,
+			isResumedSession: true,
+			cwd,
+			autoExtractResourceLinks: true,
+		});
+		return built.blocks;
+	}
+
+	#closeAcpSessionBestEffort(
+		client: EngineAcpClient,
+		agySessionId: string,
+		timeoutMs = SESSION_CLOSE_TIMEOUT_MS,
+	): Promise<void> {
+		if (!client.alive || !agySessionId) return Promise.resolve();
+		return raceWithTimeout(
+			client.sessionClose(agySessionId).catch(err => {
+				this.#logger?.debug("Best-effort ACP session/close failed", {
+					agySessionId,
+					error: err instanceof Error ? redactSecrets(err.message) : String(err),
+				});
+			}),
+			timeoutMs,
+		);
+	}
+
+	#registerProviderSessionStateHandle(
+		stateMap: Map<string, unknown>,
+		sessionKey: string,
+	): string {
+		const stateKey = `${this.#apiId}:${this.#providerId}:${sessionKey}`;
+		const handle = {
+			close: (): Promise<void> => {
+				if (stateMap.get(stateKey) === handle) {
+					stateMap.delete(stateKey);
+				}
+				return this.closeSession(sessionKey);
+			},
+			releaseSession: (targetSessionId: string): void => {
+				if (targetSessionId === sessionKey) {
+					if (stateMap.get(stateKey) === handle) {
+						stateMap.delete(stateKey);
+					}
+					void this.closeSession(sessionKey);
+				}
+			},
+		};
+		stateMap.set(stateKey, handle);
+		return stateKey;
+	}
+
+	#syncBufferedHostMetaAfterBind(state: ActiveTurnState): void {
+		if (!state.availableCommandsEmitted) {
+			const pooledCommands = this.#hostPool.getAvailableCommands?.(state.agySessionId, state.profile.id);
+			if (pooledCommands && pooledCommands.length > 0) {
+				const cloned = cloneAvailableCommands(pooledCommands);
+				this.#cacheAvailableCommands(state.sessionKey, cloned);
+				state.availableCommandsEmitted = true;
+				this.#safeInvokeAvailableCommands(state, cloned);
+			}
+		}
+		if (!state.sessionTitleEmitted) {
+			const pooledInfo = this.#hostPool.getSessionInfo?.(state.agySessionId, state.profile.id);
+			const trimmedTitle = pooledInfo?.title?.trim();
+			if (trimmedTitle) {
+				state.sessionTitleEmitted = true;
+				this.#safeInvokeSessionTitle(state, trimmedTitle);
+			}
+		}
+	}
+
+	#cacheAvailableCommands(sessionKey: string, commands: readonly AcpAvailableCommand[]): void {
+		const cloned = cloneAvailableCommands(commands);
+		this.#availableCommands.delete(sessionKey);
+		this.#availableCommands.set(sessionKey, cloned);
+		while (this.#availableCommands.size > MAX_CACHED_AVAILABLE_COMMANDS_SESSIONS) {
+			const oldestKey = this.#availableCommands.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.#availableCommands.delete(oldestKey);
+		}
+	}
+
+	#pruneAuthRetryTimestamps(nowMs: number): void {
+		for (const [key, ts] of this.#authRetryTimestamps.entries()) {
+			if (nowMs - ts >= AUTH_RETRY_WINDOW_MS) {
+				this.#authRetryTimestamps.delete(key);
+			}
+		}
+		while (this.#authRetryTimestamps.size > MAX_AUTH_RETRY_ENTRIES) {
+			const oldestKey = this.#authRetryTimestamps.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.#authRetryTimestamps.delete(oldestKey);
+		}
+	}
+
+	#canAttemptAuthRetry(sessionKey: string, nowMs: number): boolean {
+		this.#pruneAuthRetryTimestamps(nowMs);
+		const lastRetry = this.#authRetryTimestamps.get(sessionKey);
+		return lastRetry === undefined || nowMs - lastRetry >= AUTH_RETRY_WINDOW_MS;
+	}
+
+	#recordAuthRetryTimestamp(sessionKey: string, nowMs: number): void {
+		this.#authRetryTimestamps.delete(sessionKey);
+		this.#authRetryTimestamps.set(sessionKey, nowMs);
+		this.#pruneAuthRetryTimestamps(nowMs);
+	}
+
+	#emitWorkingStatus(state: ActiveTurnState, text: string | undefined): void {
+		if (!this.#onWorkingStatus) {
+			state.lastWorkingStatus = text;
+			return;
+		}
+		if (state.lastWorkingStatus === text) return;
+		state.lastWorkingStatus = text;
+		try {
+			this.#onWorkingStatus({ sessionId: state.sessionKey, text });
+		} catch (err) {
+			this.#logger?.warn("onWorkingStatus callback threw", {
+				sessionId: state.sessionKey,
+				error: err instanceof Error ? redactSecrets(err.message) : String(err),
+			});
+		}
+	}
+
+	#refreshWorkingStatusAfterToolComplete(state: ActiveTurnState): void {
+		let latestActive: NativeToolRecord | undefined;
+		for (const rec of state.nativeTools.values()) {
+			if (!rec.emitted && !isTerminalNativeToolStatus(rec.status)) {
+				latestActive = rec;
+			}
+		}
+		if (latestActive) {
+			this.#emitWorkingStatus(state, formatWorkingToolStatus(latestActive.title, latestActive.toolKind));
+		} else {
+			this.#emitWorkingStatus(state, "Thinking…");
+		}
+	}
+
+	#safeInvokeSessionTitle(state: ActiveTurnState, title: string): void {
+		if (!this.#onSessionTitle) return;
+		try {
+			this.#onSessionTitle({
+				sessionId: state.sessionKey,
+				agySessionId: state.agySessionId,
+				title,
+			});
+		} catch (err) {
+			this.#logger?.warn("onSessionTitle callback threw", {
+				sessionId: state.sessionKey,
+				error: err instanceof Error ? redactSecrets(err.message) : String(err),
+			});
+		}
+	}
+
+	#safeInvokePlanUpdate(
+		state: ActiveTurnState,
+		entries: Array<{ content: string; status: string; priority?: string }>,
+	): void {
+		if (!this.#onPlanUpdate) return;
+		try {
+			this.#onPlanUpdate({
+				sessionId: state.sessionKey,
+				agySessionId: state.agySessionId,
+				entries,
+			});
+		} catch (err) {
+			this.#logger?.warn("onPlanUpdate callback threw", {
+				sessionId: state.sessionKey,
+				error: err instanceof Error ? redactSecrets(err.message) : String(err),
+			});
+		}
+	}
+
+	#safeInvokeAvailableCommands(state: ActiveTurnState, commands: AcpAvailableCommand[]): void {
+		if (!this.#onAvailableCommands) return;
+		try {
+			this.#onAvailableCommands({
+				sessionId: state.sessionKey,
+				agySessionId: state.agySessionId,
+				commands,
+			});
+		} catch (err) {
+			this.#logger?.warn("onAvailableCommands callback threw", {
+				sessionId: state.sessionKey,
+				error: err instanceof Error ? redactSecrets(err.message) : String(err),
+			});
+		}
 	}
 
 	#releaseLeaseOnce(state: ActiveTurnState): void {
@@ -2435,7 +3545,10 @@ export class AntigravityEngine {
 		for (const rec of state.nativeTools.values()) {
 			if (!rec.emitted) {
 				rec.emitted = true;
-				writer.nativeToolStep(rec);
+				writer.nativeToolStep({
+					...rec,
+					output: rec.output ?? rec.rawOutputFallback,
+				});
 			}
 		}
 	}

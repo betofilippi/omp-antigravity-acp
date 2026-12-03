@@ -20,6 +20,7 @@ import type {
 } from "../src/core/types.ts";
 import { AgyUsageService } from "../src/core/usage.ts";
 import {
+	PLAN_WIDGET_KEY,
 	createAntigravityExtension,
 	type AntigravityExtensionInstance,
 	type OmpApprovalAnswer,
@@ -28,8 +29,11 @@ import {
 	type OmpAskDialogResult,
 	type OmpExtensionApi,
 	type OmpExtensionContext,
+	type OmpFormDialogResult,
+	type OmpFormDismissal,
 	type OmpProviderRegistrationConfig,
 	type OmpRegisteredCommandOptions,
+	type OmpWidgetContent,
 } from "../src/omp-extension/omp-antigravity-acp.ts";
 
 // ============================================================================
@@ -576,6 +580,87 @@ async function handlePrompt(id, params) {
 			return;
 		}
 
+		// SCENARIO 7: Wave 2B full-stack rich UI (diff permission + grants, declinableFormDialog, session_info_update, plan, available_commands_update)
+		if (text.includes("SCENARIO_7_WAVE2B")) {
+			sendUpdate(sessionId, {
+				sessionUpdate: "available_commands_update",
+				availableCommands: [
+					{ name: "grill-me", description: "Interactive architecture interview" },
+					{ name: "swarm", description: "Multi-agent swarm" },
+				],
+			});
+			sendUpdate(sessionId, {
+				sessionUpdate: "session_info_update",
+				title: "Wave 2B Integration Session",
+			});
+			sendUpdate(sessionId, {
+				sessionUpdate: "plan",
+				entries: [
+					{ content: "Inspect diff", status: "completed" },
+					{ content: "Collect form input", status: "in_progress" },
+				],
+			});
+			const permResp = await sendServerRequest("session/request_permission", {
+				sessionId,
+				toolCall: {
+					toolCallId: "tc_diff_w2b",
+					title: "Patch src/core/demo.ts",
+					kind: "edit",
+					locations: [{ path: "src/core/demo.ts", line: 4 }],
+					content: [
+						{
+							type: "diff",
+							path: "src/core/demo.ts",
+							oldText: "export const v = 1;",
+							newText: "export const v = 2;",
+						},
+					],
+				},
+				options: [
+					{ optionId: "allow_once_w2b", name: "Allow once", kind: "allow_once" },
+					{ optionId: "allow_always_w2b", name: "Allow always", kind: "allow_always" },
+					{ optionId: "reject_w2b", name: "Reject", kind: "reject_once" },
+				],
+			});
+			const elicitResp = await sendServerRequest("elicitation/create", {
+				sessionId,
+				message: "Select release channels",
+				mode: "form",
+				requestedSchema: {
+					type: "object",
+					required: ["channels"],
+					properties: {
+						channels: {
+							type: "array",
+							title: "Channels",
+							items: { type: "string", enum: ["canary", "stable"] },
+							default: ["canary"],
+						},
+					},
+				},
+			});
+			logTrace({ event: "wave2b_responses", permResp, elicitResp });
+			sendUpdate(sessionId, {
+				sessionUpdate: "agent_message_chunk",
+				content: {
+					type: "text",
+					text:
+						"W2B_OK perm=" +
+						(permResp?.outcome?.optionId ?? permResp?.outcome?.outcome ?? "none") +
+						" elicit=" +
+						(elicitResp?.action ?? "none") +
+						":" +
+						JSON.stringify(elicitResp?.content?.channels ?? []),
+				},
+			});
+			sendFrame({
+				jsonrpc: "2.0",
+				id,
+				result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } },
+			});
+			return;
+		}
+
 		// SCENARIO 1 (Turn 1 & Turn 2 resumed): full streaming thinking + native tool with diff + text + usage
 		sendUpdate(sessionId, {
 			sessionUpdate: "agent_thought_chunk",
@@ -758,6 +843,7 @@ async function handleRequest(msg) {
 	}
 
 	if (method === "session/close") {
+		logTrace({ event: "session_close", sessionId: params?.sessionId });
 		sessions.delete(params?.sessionId);
 		sendFrame({ jsonrpc: "2.0", id, result: {} });
 		return;
@@ -825,6 +911,11 @@ interface CapturedOmpHost {
 	statuses: Array<{ key: string; text: string | undefined }>;
 	approveCalls: OmpApprovalPrompt[];
 	askDialogCalls: OmpAskDialogQuestion[][];
+	formHtmlCalls: string[];
+	sessionNames: string[];
+	sentUserMessages: string[];
+	widgets: Array<{ key: string; content: OmpWidgetContent }>;
+	workingMessages: Array<string | undefined>;
 	emit(event: string, payload: unknown, ctx: OmpExtensionContext): Promise<void>;
 	createUiContext(
 		cwd: string,
@@ -832,6 +923,7 @@ interface CapturedOmpHost {
 		overrides?: {
 			approveAnswer?: OmpApprovalAnswer;
 			askDialogResult?: OmpAskDialogResult;
+			declinableFormResult?: OmpFormDialogResult | OmpFormDismissal;
 		},
 	): OmpExtensionContext;
 }
@@ -844,6 +936,11 @@ function createOmpHostHarness(): CapturedOmpHost {
 	const statuses: Array<{ key: string; text: string | undefined }> = [];
 	const approveCalls: OmpApprovalPrompt[] = [];
 	const askDialogCalls: OmpAskDialogQuestion[][] = [];
+	const formHtmlCalls: string[] = [];
+	const sessionNames: string[] = [];
+	const sentUserMessages: string[] = [];
+	const widgets: Array<{ key: string; content: OmpWidgetContent }> = [];
+	const workingMessages: Array<string | undefined> = [];
 
 	const api: OmpExtensionApi = {
 		registerProvider(name, config) {
@@ -854,6 +951,15 @@ function createOmpHostHarness(): CapturedOmpHost {
 		},
 		getCommands() {
 			return Array.from(commands.keys()).map(name => ({ name }));
+		},
+		getSessionName() {
+			return sessionNames.at(-1);
+		},
+		setSessionName(name) {
+			sessionNames.push(name);
+		},
+		async sendUserMessage(content) {
+			sentUserMessages.push(content);
 		},
 		on(event: string, handler: (event: unknown, ctx: OmpExtensionContext) => Promise<unknown> | unknown) {
 			const list = handlers.get(event) ?? [];
@@ -875,6 +981,7 @@ function createOmpHostHarness(): CapturedOmpHost {
 		overrides?: {
 			approveAnswer?: OmpApprovalAnswer;
 			askDialogResult?: OmpAskDialogResult;
+			declinableFormResult?: OmpFormDialogResult | OmpFormDismissal;
 		},
 	): OmpExtensionContext => ({
 		hasUI: true,
@@ -903,6 +1010,14 @@ function createOmpHostHarness(): CapturedOmpHost {
 					}
 				);
 			},
+			...(overrides?.declinableFormResult !== undefined
+				? {
+						async declinableFormDialog(html: string) {
+							formHtmlCalls.push(html);
+							return overrides.declinableFormResult!;
+						},
+					}
+				: {}),
 			async select(_title, options) {
 				const first = options[0];
 				return typeof first === "string" ? first : first?.label;
@@ -919,6 +1034,12 @@ function createOmpHostHarness(): CapturedOmpHost {
 			setStatus(key, text) {
 				statuses.push({ key, text });
 			},
+			setWidget(key, content) {
+				widgets.push({ key, content });
+			},
+			setWorkingMessage(msg) {
+				workingMessages.push(msg);
+			},
 		},
 	});
 
@@ -931,6 +1052,11 @@ function createOmpHostHarness(): CapturedOmpHost {
 		statuses,
 		approveCalls,
 		askDialogCalls,
+		formHtmlCalls,
+		sessionNames,
+		sentUserMessages,
+		widgets,
+		workingMessages,
 		emit,
 		createUiContext,
 	};
@@ -1691,6 +1817,61 @@ describe("Full-Stack E2E Integration (Real Core Stack + Multi-Session Fake agy A
 			expect(stack.ext.hostPool.stats().aliveHosts).toBe(1);
 			expect(stack.ext.hostPool.stats().profiles[0]?.pid).toBe(hostPid);
 			expect(stack.ext.hostPool.stats().totalInFlight).toBe(0);
+		} finally {
+			await stack.ext.shutdown();
+		}
+	});
+
+	test("Scenario 7: Wave 2B full-stack diff approval+grants, declinableFormDialog, session_info_update, plan widget, /antigravity cmd, and session_clear -> session/close", async () => {
+		const rootDir = fs.mkdtempSync(path.join(suiteTmpDir, "s7-"));
+		const workDir = path.join(rootDir, "workspace");
+		fs.mkdirSync(workDir, { recursive: true });
+		const traceFile = path.join(rootDir, "trace.jsonl");
+		const sessionsFile = path.join(rootDir, "fake-sessions.json");
+		const sessionId = "omp-session-s7";
+
+		const stack = buildRealFullStack({ rootDir, fakeAgyPath, traceFile, sessionsFile });
+		try {
+			const uiCtx = stack.host.createUiContext(workDir, sessionId, {
+				approveAnswer: { grant: "target", always: true },
+				declinableFormResult: { data: { channels: ["canary", "stable"] } },
+			});
+			await stack.host.emit("session_start", {}, uiCtx);
+
+			const stream = stack.provider.streamSimple(
+				makeModel("gemini-4-neon"),
+				{ messages: [{ role: "user", content: "SCENARIO_7_WAVE2B" }] },
+				{ sessionId, cwd: workDir, approvalMode: "default" },
+			);
+			const { message } = await consumeStream(stream);
+
+			expect(message.stopReason).toBe("stop");
+			expect(extractText(message)).toBe('W2B_OK perm=allow_always_w2b elicit=accept:["canary","stable"]');
+
+			// Verify multi-hunk diff + grants reached ctx.ui.approve
+			expect(stack.host.approveCalls).toHaveLength(1);
+			expect(stack.host.approveCalls[0]?.full).toContain("--- a/src/core/demo.ts");
+			expect(stack.host.approveCalls[0]?.grants?.map(g => g.scope)).toEqual(["target", "folder"]);
+
+			// Verify declinableFormDialog received escaped HTML checkbox form
+			expect(stack.host.formHtmlCalls).toHaveLength(1);
+			expect(stack.host.formHtmlCalls[0]).toContain('type="checkbox"');
+
+			// Verify session_info_update -> setSessionName, plan -> setWidget, workingStatus cleared
+			expect(stack.host.sessionNames).toEqual(["Wave 2B Integration Session"]);
+			expect(stack.host.widgets.some(w => w.key === PLAN_WIDGET_KEY && typeof w.content === "function")).toBe(true);
+			expect(stack.host.workingMessages.at(-1)).toBeUndefined();
+
+			// Verify /antigravity cmd dispatches announced command via pi.sendUserMessage
+			const cmd = stack.host.commands.get("antigravity")!;
+			await cmd.handler("cmd grill-me check architecture", uiCtx);
+			expect(stack.host.sentUserMessages).toEqual(["/grill-me check architecture"]);
+
+			// Verify session_clear closes live ACP session over real stdio (`session/close`) and clears plan widget
+			await stack.host.emit("session_clear", {}, uiCtx);
+			const trace = readTrace(traceFile);
+			expect(trace.some(e => e.event === "session_close")).toBe(true);
+			expect(stack.host.widgets.at(-1)).toEqual({ key: PLAN_WIDGET_KEY, content: undefined });
 		} finally {
 			await stack.ext.shutdown();
 		}

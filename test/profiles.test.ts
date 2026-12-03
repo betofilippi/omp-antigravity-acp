@@ -413,7 +413,11 @@ describe("ProfileStore", () => {
 
 	test("buildAgyRuntimeEnv enforces macOS Keychain safety guard even when profiles.json is edited directly", () => {
 		const rootDir = makeTempDir();
-		const darwinStore = new ProfileStore({ rootDir, platform: "darwin", env: { HOME: "/Users/dev" } });
+		const darwinStore = new ProfileStore({
+			rootDir,
+			platform: "darwin",
+			env: { HOME: "/Users/dev", GEMINI_API_KEY: "test-mac-payg-key" },
+		});
 		const isoOauth = makeIsolatedProfile({ id: "edited-mac-oauth" });
 
 		// Isolated OAuth profile on darwin MUST throw in buildAgyRuntimeEnv
@@ -592,5 +596,380 @@ process.exit(1);
 		expect(cancelRes.ok).toBe(false);
 		expect(cancelRes.exitCode).toBe(1);
 		expect(cancelRes.stderr).toContain("login cancelled");
+	});
+
+	test("isolated agent-platform restores Vertex/ADC env vars while keeping non-ADC keys scrubbed for all isolated profiles", () => {
+		const rootDir = makeTempDir();
+		const parentEnv: Record<string, string | undefined> = {
+			HOME: "/home/real-user",
+			PATH: "/usr/bin",
+			GEMINI_API_KEY: "ambient-gemini-key",
+			GOOGLE_API_KEY: "ambient-google-key",
+			GOOGLE_APPLICATION_CREDENTIALS: "/etc/gcp/adc.json",
+			AGY_ADC_AUTH: "1",
+			GOOGLE_CLOUD_PROJECT: "env-gcp-project",
+			GOOGLE_CLOUD_LOCATION: "us-east1",
+			GNOME_KEYRING_CONTROL: "/run/user/1000/keyring",
+			XDG_CONFIG_HOME: "/home/real-user/.config",
+		};
+		const store = new ProfileStore({ rootDir, platform: "linux", env: parentEnv });
+
+		// Isolated agent-platform WITH vertexConfig overrides project/location and restores ADC credentials
+		const vertexWithConfig = makeIsolatedProfile({
+			id: "vertex-prod",
+			kind: "agent-platform",
+			authMethod: "agent-platform",
+			billingClass: "metered",
+			vertexConfig: { project: "cfg-project", location: "europe-west4" },
+		});
+		const builtWithCfg = store.buildAgyRuntimeEnv(vertexWithConfig);
+		expect(builtWithCfg.env.GOOGLE_APPLICATION_CREDENTIALS).toBe("/etc/gcp/adc.json");
+		expect(builtWithCfg.env.AGY_ADC_AUTH).toBe("1");
+		expect(builtWithCfg.env.GOOGLE_CLOUD_PROJECT).toBe("cfg-project");
+		expect(builtWithCfg.env.GOOGLE_CLOUD_LOCATION).toBe("europe-west4");
+		// Unrelated API keys & keyring/XDG remain scrubbed!
+		expect(builtWithCfg.env.GEMINI_API_KEY).toBeUndefined();
+		expect(builtWithCfg.env.GOOGLE_API_KEY).toBeUndefined();
+		expect(builtWithCfg.env.GNOME_KEYRING_CONTROL).toBeUndefined();
+		expect(builtWithCfg.env.XDG_CONFIG_HOME).toBeUndefined();
+		expect(builtWithCfg.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+
+		// Isolated agent-platform WITHOUT vertexConfig falls back to base env project/location
+		const vertexEnvFallback = makeIsolatedProfile({
+			id: "vertex-env",
+			kind: "agent-platform",
+			authMethod: "agent-platform",
+			billingClass: "metered",
+		});
+		const builtFallback = store.buildAgyRuntimeEnv(vertexEnvFallback);
+		expect(builtFallback.env.GOOGLE_APPLICATION_CREDENTIALS).toBe("/etc/gcp/adc.json");
+		expect(builtFallback.env.AGY_ADC_AUTH).toBe("1");
+		expect(builtFallback.env.GOOGLE_CLOUD_PROJECT).toBe("env-gcp-project");
+		expect(builtFallback.env.GOOGLE_CLOUD_LOCATION).toBe("us-east1");
+
+		// Isolated OAuth profile still scrubs ALL ISOLATED_PROFILE_SCRUB_ENV_KEYS including ADC!
+		const isoOauth = makeIsolatedProfile({ id: "oauth-iso" });
+		const builtOauth = store.buildAgyRuntimeEnv(isoOauth);
+		for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
+			expect(builtOauth.env[key]).toBeUndefined();
+		}
+	});
+
+	test("gemini-api-key fails fast with actionable error when apiKeyEnvVar is unset or empty", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({
+			rootDir,
+			platform: "linux",
+			env: {
+				HOME: "/home/dev",
+				EMPTY_GEMINI_KEY: "   ",
+			},
+		});
+
+		const missingKeyProfile = makeIsolatedProfile({
+			id: "payg-missing",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			apiKeyEnvVar: "UNSET_GEMINI_KEY",
+		});
+		expect(() => store.buildAgyRuntimeEnv(missingKeyProfile)).toThrow(/UNSET_GEMINI_KEY.*unset or empty/i);
+		expect(() => store.buildModelDiscoveryEnv(missingKeyProfile)).toThrow(/UNSET_GEMINI_KEY.*unset or empty/i);
+
+		const emptyKeyProfile = makeIsolatedProfile({
+			id: "payg-empty",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			apiKeyEnvVar: "EMPTY_GEMINI_KEY",
+		});
+		expect(() => store.buildAgyRuntimeEnv(emptyKeyProfile)).toThrow(/EMPTY_GEMINI_KEY.*unset or empty/i);
+	});
+
+	test("buildModelDiscoveryEnv preserves gemini-api-key and agent-platform credentials while isolating HOME", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({
+			rootDir,
+			platform: "linux",
+			env: {
+				HOME: "/home/dev",
+				GEMINI_API_KEY: "ambient-should-not-leak-to-oauth",
+				MY_PAYG_KEY: "payg-discovery-key",
+				GOOGLE_APPLICATION_CREDENTIALS: "/etc/gcp/adc.json",
+				AGY_ADC_AUTH: "1",
+				GOOGLE_CLOUD_PROJECT: "vertex-proj",
+				GOOGLE_CLOUD_LOCATION: "us-central1",
+			},
+		});
+
+		const payg = makeIsolatedProfile({
+			id: "payg",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			apiKeyEnvVar: "MY_PAYG_KEY",
+		});
+		const paygEnv = store.buildModelDiscoveryEnv(payg);
+		expect(paygEnv.args).toEqual([]);
+		expect(paygEnv.env.HOME).toBe(path.join(rootDir, "profiles", "payg"));
+		expect(paygEnv.env.GEMINI_API_KEY).toBe("payg-discovery-key");
+		expect(paygEnv.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+
+		const vertex = makeIsolatedProfile({
+			id: "vertex",
+			kind: "agent-platform",
+			authMethod: "agent-platform",
+			billingClass: "metered",
+			vertexConfig: { project: "override-proj", location: "us-west1" },
+		});
+		const vertexEnv = store.buildModelDiscoveryEnv(vertex);
+		expect(vertexEnv.env.HOME).toBe(path.join(rootDir, "profiles", "vertex"));
+		expect(vertexEnv.env.GOOGLE_APPLICATION_CREDENTIALS).toBe("/etc/gcp/adc.json");
+		expect(vertexEnv.env.AGY_ADC_AUTH).toBe("1");
+		expect(vertexEnv.env.GOOGLE_CLOUD_PROJECT).toBe("override-proj");
+		expect(vertexEnv.env.GOOGLE_CLOUD_LOCATION).toBe("us-west1");
+		expect(vertexEnv.env.GEMINI_API_KEY).toBeUndefined();
+
+		const oauth = makeIsolatedProfile({ id: "oauth-sub" });
+		const oauthEnv = store.buildModelDiscoveryEnv(oauth);
+		expect(oauthEnv.env.GEMINI_API_KEY).toBeUndefined();
+		expect(oauthEnv.env.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+		expect(oauthEnv.env.HOME).toBe(path.join(rootDir, "profiles", "oauth-sub"));
+	});
+
+	test("supports opt-in process knobs across profiles.json, profile fields, and runtime options without forbidden flags", () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: "/home/dev" } });
+		const cfg = store.load();
+		cfg.sandbox = true;
+		cfg.disableTelemetry = true;
+		cfg.autoCompactOverride = "800K";
+		cfg.disableEmbeddedRipgrep = true;
+		cfg.hideAccountInfo = true;
+		store.save(cfg);
+
+		// Reload verifies knobs persist cleanly in profiles.json
+		const reloaded = store.load();
+		expect(reloaded.sandbox).toBe(true);
+		expect(reloaded.disableTelemetry).toBe(true);
+		expect(reloaded.autoCompactOverride).toBe("800K");
+		expect(reloaded.disableEmbeddedRipgrep).toBe(true);
+		expect(reloaded.hideAccountInfo).toBe(true);
+
+		const defProfile = reloaded.profiles[0]!;
+		const builtFromTopLevel = store.buildAgyRuntimeEnv(defProfile);
+		expect(builtFromTopLevel.args).toContain("--sandbox");
+		expect(builtFromTopLevel.args).toContain("--disable-telemetry");
+		expect(builtFromTopLevel.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("800K");
+		expect(builtFromTopLevel.env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP).toBe("true");
+		expect(builtFromTopLevel.env.AGY_CLI_HIDE_ACCOUNT_INFO).toBe("true");
+		expect(builtFromTopLevel.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe("true");
+
+		// Profile-level fields override top-level config, and call options override profile fields
+		const customProfile = store.upsertProfile({
+			...makeIsolatedProfile({ id: "knob-override" }),
+			sandbox: false,
+			autoCompactOverride: "80%",
+			hideAccountInfo: false,
+		});
+		const builtProfileOverride = store.buildAgyRuntimeEnv(customProfile);
+		expect(builtProfileOverride.args).not.toContain("--sandbox");
+		expect(builtProfileOverride.args).toContain("--disable-telemetry");
+		expect(builtProfileOverride.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("80%");
+		expect(builtProfileOverride.env.AGY_CLI_HIDE_ACCOUNT_INFO).toBeUndefined();
+
+		const builtCallOverride = store.buildAgyRuntimeEnv(customProfile, {
+			sandbox: true,
+			disableTelemetry: false,
+			autoCompactOverride: "0.5M",
+		});
+		expect(builtCallOverride.args).toContain("--sandbox");
+		expect(builtCallOverride.args).not.toContain("--disable-telemetry");
+		expect(builtCallOverride.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("0.5M");
+
+		// Rejects invalid/secret autoCompactOverride on save
+		expect(() =>
+			store.upsertProfile({
+				...makeIsolatedProfile({ id: "bad-compact" }),
+				autoCompactOverride: "ya29.secret_token_value_1234567890",
+			}),
+		).toThrow(/autoCompactOverride/);
+
+		// Also supports nested `processKnobs` property from shared types.ts contract
+		const nestedKnobProfile = store.upsertProfile({
+			...makeIsolatedProfile({ id: "nested-knobs" }),
+			processKnobs: { sandbox: false, autoCompactOverride: "700000" },
+		});
+		expect(nestedKnobProfile.processKnobs).toEqual({ sandbox: false, autoCompactOverride: "700000" });
+		const builtNested = store.buildAgyRuntimeEnv(nestedKnobProfile);
+		expect(builtNested.args).not.toContain("--sandbox");
+		expect(builtNested.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("700000");
+	});
+
+	test("runConversationsCommand enforces --dry-run by default on compact/clean, serializes per profile, and redacts output", async () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: "/home/dev" } });
+		store.load();
+		store.upsertProfile(makeIsolatedProfile({ id: "work" }));
+
+		const calls: Array<{ args: string[]; home?: string; autoUpdate?: string }> = [];
+		const runner: AgyCommandRunner = {
+			async exec(_bin, args, options): Promise<SubprocessResult> {
+				calls.push({
+					args: [...args],
+					home: options.env.HOME,
+					autoUpdate: options.env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY],
+				});
+				return {
+					exitCode: 0,
+					stdout: "Conversations output Bearer eyJhbGciOiJIUzI1NiJ9.supersecretvalue",
+					stderr: "",
+				};
+			},
+		};
+
+		// 1. list with limit & sort
+		const listRes = await store.runConversationsCommand("work", "list", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+			limit: 10,
+			sort: "size",
+		});
+		expect(listRes.ok).toBe(true);
+		expect(listRes.dryRun).toBe(false);
+		expect(listRes.stdout).toContain("Bearer <redacted>");
+		expect(listRes.stdout).not.toContain("supersecretvalue");
+		expect(calls[0]?.args).toEqual(["conversations", "list", "--limit", "10", "--sort", "size"]);
+		expect(calls[0]?.home).toBe(path.join(rootDir, "profiles", "work"));
+		expect(calls[0]?.autoUpdate).toBe("true");
+
+		// 2. compact without confirm enforces --dry-run
+		const compactDry = await store.runConversationsCommand("work", "compact", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+			ids: ["conv-123"],
+		});
+		expect(compactDry.dryRun).toBe(true);
+		expect(calls[1]?.args).toEqual(["conversations", "compact", "--dry-run", "conv-123"]);
+
+		// 3. clean without confirm enforces --dry-run; with confirm: true passes --yes
+		const cleanDry = await store.runConversationsCommand("work", "clean", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+			keepRecent: 20,
+			minSize: "50MB",
+			olderThan: "30d",
+		});
+		expect(cleanDry.dryRun).toBe(true);
+		expect(calls[2]?.args).toEqual([
+			"conversations",
+			"clean",
+			"--dry-run",
+			"--keep-recent",
+			"20",
+			"--min-size",
+			"50MB",
+			"--older-than",
+			"30d",
+		]);
+
+		const cleanConfirmed = await store.runConversationsCommand("work", "clean", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+			confirm: true,
+			keepRecent: 5,
+		});
+		expect(cleanConfirmed.dryRun).toBe(false);
+		expect(calls[3]?.args).toEqual(["conversations", "clean", "--yes", "--keep-recent", "5"]);
+
+		// 4. Rejects flag injection in ids / minSize / olderThan
+		await expect(
+			store.runConversationsCommand("work", "compact", {
+				binaryPath: "/usr/bin/agy",
+				runner,
+				ids: ["--yes"],
+			}),
+		).rejects.toThrow(/Invalid conversation id/i);
+		await expect(
+			store.runConversationsCommand("work", "clean", {
+				binaryPath: "/usr/bin/agy",
+				runner,
+				minSize: "--yes",
+			}),
+		).rejects.toThrow(/Invalid minSize/i);
+		await expect(
+			store.runConversationsCommand("work", "clean", {
+				binaryPath: "/usr/bin/agy",
+				runner,
+				olderThan: "--agent",
+			}),
+		).rejects.toThrow(/Invalid olderThan/i);
+
+		// 5. Serializes concurrent invocations on the same profile (#1884 safety)
+		let activeCount = 0;
+		let maxConcurrent = 0;
+		const serialRunner: AgyCommandRunner = {
+			async exec(): Promise<SubprocessResult> {
+				activeCount += 1;
+				maxConcurrent = Math.max(maxConcurrent, activeCount);
+				await Bun.sleep(15);
+				activeCount -= 1;
+				return { exitCode: 0, stdout: "ok", stderr: "" };
+			},
+		};
+		await Promise.all([
+			store.runConversationsCommand("work", "list", { binaryPath: "/usr/bin/agy", runner: serialRunner }),
+			store.runConversationsCommand("work", "list", { binaryPath: "/usr/bin/agy", runner: serialRunner }),
+		]);
+		expect(maxConcurrent).toBe(1);
+	});
+
+	test("runRemoteControlStatus runs strictly read-only status with bounded timeout and redacted output", async () => {
+		const rootDir = makeTempDir();
+		const store = new ProfileStore({ rootDir, platform: "linux", env: { HOME: "/home/dev" } });
+		store.load();
+
+		const captured: Array<{ args: string[]; timeoutMs?: number }> = [];
+		let responseText = "antigravity-cli-daemon.service: inactive (dead)";
+		let exitCode = 0;
+
+		const runner: AgyCommandRunner = {
+			async exec(_bin, args, options): Promise<SubprocessResult> {
+				captured.push({ args: [...args], timeoutMs: options.timeoutMs });
+				return { exitCode, stdout: responseText, stderr: "" };
+			},
+		};
+
+		const inactive = await store.runRemoteControlStatus("default", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+			timeoutMs: 999_999, // must be bounded to <= 30_000
+		});
+		expect(inactive.ok).toBe(true);
+		expect(inactive.active).toBe(false);
+		expect(inactive.status).toBe("inactive");
+		expect(captured[0]?.args).toEqual(["remote-control", "status"]);
+		expect(captured[0]?.timeoutMs).toBeLessThanOrEqual(30_000);
+
+		responseText = "Remote control daemon is active (running) Bearer abcdef1234567890_secret";
+		const active = await store.runRemoteControlStatus("default", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+		});
+		expect(active.ok).toBe(true);
+		expect(active.active).toBe(true);
+		expect(active.status).toBe("active");
+		expect(active.stdout).toContain("Bearer <redacted>");
+		expect(active.stdout).not.toContain("abcdef1234567890_secret");
+
+		exitCode = 1;
+		responseText = "";
+		const failed = await store.runRemoteControlStatus("default", {
+			binaryPath: "/usr/bin/agy",
+			runner,
+		});
+		expect(failed.ok).toBe(false);
+		expect(failed.active).toBe(false);
+		expect(failed.status).toBe("unknown");
 	});
 });

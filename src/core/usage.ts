@@ -10,6 +10,7 @@
  */
 
 import {
+	assertCompliantAgyArgs,
 	classifyModelFamily,
 	parseAgyResetTimestamp,
 	redactSecrets,
@@ -37,6 +38,8 @@ export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 export const WEEKLY_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_USAGE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_MIN_POLL_SPACING_MS = 60_000;
+export const DEFAULT_CREDITS_TTL_MS = 5 * 60 * 1000;
+export const DEFAULT_CREDITS_MIN_SPACING_MS = 30_000;
 const DEFAULT_USAGE_TIMEOUT_MS = 15_000;
 const RESERVE_BOUNDARY_EPSILON = 1e-9;
 
@@ -224,6 +227,81 @@ export function quotaSnapshotToOmpReport(
 }
 
 // ============================================================================
+// agy -p "/credits" --output-format json Parser
+// ============================================================================
+
+export interface CreditsSnapshot {
+	profileId: string;
+	fetchedAtMs: number;
+	remainingCredits: number;
+	totalCredits?: number;
+	usedCredits?: number;
+	resetsAtMs?: number;
+}
+
+export interface FetchProfileCreditsOptions {
+	force?: boolean;
+	signal?: AbortSignal;
+}
+
+/**
+ * Parse stdout from `agy -p "/credits" --output-format json` into a normalized
+ * `CreditsSnapshot` (`{ command: { name: "credits", data: { remaining_credits: N } } }`).
+ * Returns `null` on malformed/empty output or missing numeric balance.
+ */
+export function parseAgyCreditsJson(
+	rawStdout: string,
+	profileId: string,
+	fetchedAtMs = Date.now(),
+): CreditsSnapshot | null {
+	const parsed = parseJsonTolerant(rawStdout);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return null;
+	}
+
+	const root = parsed as Record<string, unknown>;
+	const data = extractCreditsDataObject(root);
+	if (!data) {
+		return null;
+	}
+
+	const remaining = extractFiniteNonNegativeNumber(data, [
+		"remaining_credits",
+		"remainingCredits",
+		"available_credits",
+		"availableCredits",
+		"credits",
+		"balance",
+	]);
+	if (remaining === undefined) {
+		return null;
+	}
+
+	const snapshot: CreditsSnapshot = {
+		profileId,
+		fetchedAtMs,
+		remainingCredits: remaining,
+	};
+
+	const total = extractFiniteNonNegativeNumber(data, ["total_credits", "totalCredits"]);
+	if (total !== undefined) snapshot.totalCredits = total;
+
+	const used = extractFiniteNonNegativeNumber(data, ["used_credits", "usedCredits"]);
+	if (used !== undefined) snapshot.usedCredits = used;
+
+	const rawReset =
+		typeof data.reset_time === "string"
+			? data.reset_time
+			: typeof data.resetTime === "string"
+				? data.resetTime
+				: undefined;
+	const resetsAtMs = parseAgyResetTimestamp(rawReset);
+	if (resetsAtMs !== undefined) snapshot.resetsAtMs = resetsAtMs;
+
+	return snapshot;
+}
+
+// ============================================================================
 // AgyUsageService (On-Demand + Lazy TTL + Spacing + In-Flight Coalescing)
 // ============================================================================
 
@@ -235,6 +313,8 @@ export interface AgyUsageServiceOptions {
 	logger?: BridgeLogger;
 	ttlMs?: number;
 	minSpacingMs?: number;
+	creditsTtlMs?: number;
+	creditsMinSpacingMs?: number;
 	timeoutMs?: number;
 	onSnapshot?: (snapshot: QuotaSnapshot) => void;
 }
@@ -244,8 +324,8 @@ export interface FetchProfileQuotaOptions {
 	signal?: AbortSignal;
 }
 
-interface InFlightUsageProbe {
-	promise: Promise<QuotaSnapshot | null>;
+interface InFlightProbe<T> {
+	promise: Promise<T | null>;
 	controller: AbortController;
 	activeWaiters: number;
 	settled: boolean;
@@ -259,12 +339,18 @@ export class AgyUsageService {
 	readonly #logger?: BridgeLogger;
 	readonly #ttlMs: number;
 	readonly #minSpacingMs: number;
+	readonly #creditsTtlMs: number;
+	readonly #creditsMinSpacingMs: number;
 	readonly #timeoutMs: number;
 	readonly #onSnapshot?: (snapshot: QuotaSnapshot) => void;
 
 	readonly #cache = new Map<string, QuotaSnapshot>();
 	readonly #lastAttemptMs = new Map<string, number>();
-	readonly #inFlight = new Map<string, InFlightUsageProbe>();
+	readonly #inFlight = new Map<string, InFlightProbe<QuotaSnapshot>>();
+
+	readonly #creditsCache = new Map<string, CreditsSnapshot>();
+	readonly #lastCreditsAttemptMs = new Map<string, number>();
+	readonly #creditsInFlight = new Map<string, InFlightProbe<CreditsSnapshot>>();
 
 	constructor(options: AgyUsageServiceOptions) {
 		this.#binaryPath = options.binaryPath;
@@ -274,12 +360,19 @@ export class AgyUsageService {
 		this.#logger = options.logger;
 		this.#ttlMs = options.ttlMs ?? DEFAULT_USAGE_TTL_MS;
 		this.#minSpacingMs = options.minSpacingMs ?? DEFAULT_MIN_POLL_SPACING_MS;
+		this.#creditsTtlMs = options.creditsTtlMs ?? DEFAULT_CREDITS_TTL_MS;
+		this.#creditsMinSpacingMs = options.creditsMinSpacingMs ?? DEFAULT_CREDITS_MIN_SPACING_MS;
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
 		this.#onSnapshot = options.onSnapshot;
 	}
 
 	getCached(profileId: string): QuotaSnapshot | undefined {
 		const cached = this.#cache.get(profileId);
+		return cached ? structuredClone(cached) : undefined;
+	}
+
+	getCachedCredits(profileId: string): CreditsSnapshot | undefined {
+		const cached = this.#creditsCache.get(profileId);
 		return cached ? structuredClone(cached) : undefined;
 	}
 
@@ -322,7 +415,7 @@ export class AgyUsageService {
 
 		const controller = new AbortController();
 		const deferred = Promise.withResolvers<QuotaSnapshot | null>();
-		const flight: InFlightUsageProbe = {
+		const flight: InFlightProbe<QuotaSnapshot> = {
 			promise: deferred.promise,
 			controller,
 			activeWaiters: 0,
@@ -353,6 +446,81 @@ export class AgyUsageService {
 				flight.settled = true;
 				if (this.#inFlight.get(profile.id) === flight) {
 					this.#inFlight.delete(profile.id);
+				}
+			});
+
+		return await waiterPromise;
+	}
+
+	/**
+	 * On-demand `/credits` JSON query (`agy -p "/credits" --output-format json`)
+	 * with strict lazy TTL (default 5m), minimum spacing per profile (default 30s),
+	 * in-flight coalescing, and clean `null` fallback.
+	 * ZERO timers or automatic background polling (`#1884` safe).
+	 */
+	async fetchProfileCredits(
+		profile: AccountProfile,
+		options?: FetchProfileCreditsOptions,
+	): Promise<CreditsSnapshot | null> {
+		if (profile.kind !== "agy-acp") {
+			return null;
+		}
+
+		const nowMs = this.#clock.now();
+		const cached = this.#creditsCache.get(profile.id);
+
+		// 1. Fresh cache hit when not forced.
+		if (options?.force !== true && cached && nowMs - cached.fetchedAtMs < this.#creditsTtlMs) {
+			return structuredClone(cached);
+		}
+
+		// 2. Coalesce concurrent requests for the same profile.
+		const existingFlight = this.#creditsInFlight.get(profile.id);
+		if (existingFlight && !existingFlight.controller.signal.aborted) {
+			return await this.#awaitFlightWithOptionalAbort(existingFlight, options?.signal);
+		}
+
+		// 3. Enforce respectful minimum spacing per profile (30s default).
+		const lastAttempt = this.#lastCreditsAttemptMs.get(profile.id);
+		if (lastAttempt !== undefined && nowMs - lastAttempt < this.#creditsMinSpacingMs) {
+			return cached ? structuredClone(cached) : null;
+		}
+
+		if (options?.signal?.aborted) {
+			return null;
+		}
+
+		const controller = new AbortController();
+		const deferred = Promise.withResolvers<CreditsSnapshot | null>();
+		const flight: InFlightProbe<CreditsSnapshot> = {
+			promise: deferred.promise,
+			controller,
+			activeWaiters: 0,
+			settled: false,
+		};
+		this.#creditsInFlight.set(profile.id, flight);
+		this.#lastCreditsAttemptMs.set(profile.id, nowMs);
+
+		const waiterPromise = this.#awaitFlightWithOptionalAbort(flight, options?.signal);
+
+		void this.#runCreditsProbe(profile, controller.signal)
+			.then(snapshot => {
+				flight.settled = true;
+				deferred.resolve(snapshot);
+			})
+			.catch(err => {
+				flight.settled = true;
+				const msg = err instanceof Error ? err.message : String(err);
+				this.#logger?.warn("agy /credits probe threw unexpectedly", {
+					profileId: profile.id,
+					error: redactSecrets(msg),
+				});
+				deferred.resolve(null);
+			})
+			.finally(() => {
+				flight.settled = true;
+				if (this.#creditsInFlight.get(profile.id) === flight) {
+					this.#creditsInFlight.delete(profile.id);
 				}
 			});
 
@@ -396,10 +564,10 @@ export class AgyUsageService {
 		};
 	}
 
-	async #awaitFlightWithOptionalAbort(
-		flight: InFlightUsageProbe,
+	async #awaitFlightWithOptionalAbort<T>(
+		flight: InFlightProbe<T>,
 		signal?: AbortSignal,
-	): Promise<QuotaSnapshot | null> {
+	): Promise<T | null> {
 		if (signal?.aborted) {
 			return null;
 		}
@@ -450,7 +618,9 @@ export class AgyUsageService {
 			return null;
 		}
 		const probeEnv = this.#profileStore.buildUsageProbeEnv(profile);
-		const result = await this.#runner.exec(this.#binaryPath, ["usage", "--json"], {
+		const args = ["usage", "--json"];
+		assertCompliantAgyArgs(args);
+		const result = await this.#runner.exec(this.#binaryPath, args, {
 			env: probeEnv.env,
 			timeoutMs: this.#timeoutMs,
 			signal,
@@ -479,6 +649,44 @@ export class AgyUsageService {
 
 		this.#cache.set(profile.id, snapshot);
 		this.#onSnapshot?.(structuredClone(snapshot));
+		return structuredClone(snapshot);
+	}
+
+	async #runCreditsProbe(profile: AccountProfile, signal: AbortSignal): Promise<CreditsSnapshot | null> {
+		if (signal.aborted) {
+			return null;
+		}
+		const probeEnv = this.#profileStore.buildUsageProbeEnv(profile);
+		const args = ["-p", "/credits", "--output-format", "json"];
+		assertCompliantAgyArgs(args);
+		const result = await this.#runner.exec(this.#binaryPath, args, {
+			env: probeEnv.env,
+			timeoutMs: this.#timeoutMs,
+			signal,
+		});
+
+		if (signal.aborted) {
+			return null;
+		}
+
+		if (result.exitCode !== 0) {
+			this.#logger?.warn('agy -p "/credits" --output-format json returned non-zero exit code', {
+				profileId: profile.id,
+				exitCode: result.exitCode,
+				stderr: redactSecrets(result.stderr.trim()),
+			});
+			return null;
+		}
+
+		const snapshot = parseAgyCreditsJson(result.stdout, profile.id, this.#clock.now());
+		if (!snapshot) {
+			this.#logger?.warn('Failed to parse agy -p "/credits" --output-format json output', {
+				profileId: profile.id,
+			});
+			return null;
+		}
+
+		this.#creditsCache.set(profile.id, snapshot);
 		return structuredClone(snapshot);
 	}
 }
@@ -669,6 +877,36 @@ function extractGroupsArray(root: Record<string, unknown>): unknown[] | null {
 		return root.groups;
 	}
 	return null;
+}
+
+function extractCreditsDataObject(root: Record<string, unknown>): Record<string, unknown> | null {
+	const command = root.command;
+	if (command && typeof command === "object" && !Array.isArray(command)) {
+		const data = (command as Record<string, unknown>).data;
+		if (data && typeof data === "object" && !Array.isArray(data)) {
+			return data as Record<string, unknown>;
+		}
+	}
+
+	const topData = root.data;
+	if (topData && typeof topData === "object" && !Array.isArray(topData)) {
+		return topData as Record<string, unknown>;
+	}
+
+	return root;
+}
+
+function extractFiniteNonNegativeNumber(
+	obj: Record<string, unknown>,
+	keys: readonly string[],
+): number | undefined {
+	for (const key of keys) {
+		const value = obj[key];
+		if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+			return value;
+		}
+	}
+	return undefined;
 }
 
 function resolveBucketFamily(id: QuotaBucketId, groupName: string): ModelFamily {

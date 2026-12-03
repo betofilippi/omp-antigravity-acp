@@ -27,6 +27,7 @@ import type {
 	AccountProfile,
 	AcpAuthMethodId,
 	AgyCommandRunner,
+	AgyProcessKnobs,
 	BillingClass,
 	BridgeLogger,
 	Clock,
@@ -45,12 +46,25 @@ const DEFAULT_PROFILE_ID = "default";
 const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
 const DEFAULT_MAX_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_LOGIN_TIMEOUT_MS = 300_000;
+const DEFAULT_CONVERSATIONS_TIMEOUT_MS = 30_000;
+const DEFAULT_REMOTE_CONTROL_TIMEOUT_MS = 10_000;
+const MAX_REMOTE_CONTROL_TIMEOUT_MS = 30_000;
 const AUTH_URL_RE = /https:\/\/[^\s"'<>]+/i;
 const AUTH_CODE_PROMPT_RE = /paste the authorization code|press enter|enter.*authorization code/i;
 const SAFE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SAFE_ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_AUTO_COMPACT_RE = /^\d+(?:\.\d+)?(?:[kKmMgG]|%)?$/;
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_MIN_SIZE_RE = /^\d+(?:\.\d+)?(?:[BKMGT]B?)?$/i;
+const SAFE_DURATION_RE = /^\d+(?:[smhdw])$/i;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const RAW_SECRET_PREFIX_RE = /^(?:ya29\.|AIza[0-9A-Za-z_-]{20,}|1\/\/[0-9A-Za-z_-]{15,}|sk-[A-Za-z0-9_-]{15,}|Bearer\s+)/i;
+
+const VALID_CONVERSATIONS_SUBCOMMANDS: ReadonlySet<string> = new Set<ConversationsSubcommand>([
+	"list",
+	"compact",
+	"clean",
+]);
 
 const VALID_PROFILE_KINDS: ReadonlySet<string> = new Set<ProfileKind>([
 	"agy-acp",
@@ -76,6 +90,67 @@ const SYSTEM_CLOCK: Clock = {
 // ============================================================================
 // Exported Interfaces & Default Runner
 // ============================================================================
+
+export type { AgyProcessKnobs } from "./types.ts";
+
+export type AccountProfileWithKnobs = AccountProfile & AgyProcessKnobs;
+export type ProfilesConfigWithKnobs = ProfilesConfigFile & AgyProcessKnobs;
+
+export interface BuildAgyRuntimeEnvOptions extends AgyProcessKnobs {
+	allowUnsafeMacOsIsolated?: boolean;
+}
+
+export type ConversationsSubcommand = "list" | "compact" | "clean";
+
+export interface RunConversationsCommandOptions {
+	binaryPath: string;
+	runner?: AgyCommandRunner;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	/** Must be explicitly `true` to modify disk on `compact`/`clean`; defaults to `--dry-run`. */
+	confirm?: boolean;
+	/** `list` option: maximum conversations to show (`0` for all). */
+	limit?: number;
+	/** `list` option: sort order (`"size"` | `"age"`). */
+	sort?: "size" | "age";
+	/** `compact` option: restore conversations from pre-compact backups. */
+	undo?: boolean;
+	/** `compact` option: delete pre-compact backups. */
+	deleteBackups?: boolean;
+	/** `clean` option: keep N most recently modified conversations. */
+	keepRecent?: number;
+	/** `clean` option: minimum size threshold (e.g. `"50MB"`, `"1GB"`). */
+	minSize?: string;
+	/** `clean` option: minimum age threshold (e.g. `"30d"`, `"2w"`, `"24h"`). */
+	olderThan?: string;
+	/** Optional conversation IDs for `compact` or `clean`. */
+	ids?: readonly string[];
+}
+
+export interface ConversationsCommandResult {
+	ok: boolean;
+	subcommand: ConversationsSubcommand;
+	dryRun: boolean;
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+}
+
+export interface RunRemoteControlStatusOptions {
+	binaryPath: string;
+	runner?: AgyCommandRunner;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+}
+
+export interface RemoteControlStatusResult {
+	ok: boolean;
+	active: boolean;
+	status: "active" | "inactive" | "unknown";
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+}
 
 export interface ProfileEnvBuild {
 	args: string[];
@@ -406,6 +481,7 @@ export class ProfileStore {
 	readonly #env: Record<string, string | undefined>;
 	readonly #clock: Clock;
 	readonly #logger?: BridgeLogger;
+	readonly #conversationsQueues = new Map<string, Promise<unknown>>();
 
 	constructor(options: ProfileStoreOptions) {
 		this.#rootDir = path.resolve(options.rootDir);
@@ -433,7 +509,7 @@ export class ProfileStore {
 	 * Load profiles configuration from `<rootDir>/profiles.json`.
 	 * Auto-creates a sane default config with 1 `default` profile on first run.
 	 */
-	load(): ProfilesConfigFile {
+	load(): ProfilesConfigWithKnobs {
 		if (!fs.existsSync(this.#configPath)) {
 			const initial = this.#createDefaultConfig();
 			this.save(initial);
@@ -457,7 +533,7 @@ export class ProfileStore {
 	 * Atomically persist `ProfilesConfigFile` with `0o700` parent dir and `0o600` file mode.
 	 * Strips unknown fields, rejects raw API keys in `apiKeyEnvVar`, and redacts secrets/emails.
 	 */
-	save(config: ProfilesConfigFile): void {
+	save(config: ProfilesConfigWithKnobs): void {
 		const sanitized = this.#sanitizeConfigForDisk(config);
 		const serialized = `${JSON.stringify(sanitized, null, 2)}\n`;
 
@@ -479,16 +555,16 @@ export class ProfileStore {
 		}
 	}
 
-	getProfile(id: string): AccountProfile | undefined {
+	getProfile(id: string): AccountProfileWithKnobs | undefined {
 		const config = this.load();
 		return config.profiles.find(profile => profile.id === id);
 	}
 
-	listProfiles(): AccountProfile[] {
+	listProfiles(): AccountProfileWithKnobs[] {
 		return this.load().profiles;
 	}
 
-	upsertProfile(profile: AccountProfile): AccountProfile {
+	upsertProfile(profile: AccountProfileWithKnobs): AccountProfileWithKnobs {
 		const sanitizedProfile = this.#sanitizeProfile(profile);
 		const config = this.load();
 		const existingIdx = config.profiles.findIndex(item => item.id === sanitizedProfile.id);
@@ -589,8 +665,8 @@ export class ProfileStore {
 	 *   `profile.apiKeyEnvVar` dynamically from parent env.
 	 */
 	buildAgyRuntimeEnv(
-		profile: AccountProfile,
-		options?: { allowUnsafeMacOsIsolated?: boolean },
+		profile: AccountProfileWithKnobs,
+		options?: BuildAgyRuntimeEnvOptions,
 	): ProfileEnvBuild {
 		const env: Record<string, string | undefined> = { ...this.#env };
 		const args: string[] = [];
@@ -627,36 +703,60 @@ export class ProfileStore {
 			}
 		}
 
-		if (profile.kind === "gemini-api-key") {
-			delete env.GEMINI_API_KEY;
-			delete env.GOOGLE_API_KEY;
-			delete env.GOOGLE_APPLICATION_CREDENTIALS;
-			if (profile.apiKeyEnvVar) {
-				this.#assertValidApiKeyEnvVar(profile.apiKeyEnvVar);
-				const resolvedKey = this.#env[profile.apiKeyEnvVar];
-				if (resolvedKey && resolvedKey.trim().length > 0) {
-					env.GEMINI_API_KEY = resolvedKey;
-				} else {
-					this.#logger?.warn("Configured apiKeyEnvVar is not set in environment", {
-						profileId: profile.id,
-						apiKeyEnvVar: profile.apiKeyEnvVar,
-					});
-				}
-			}
-		} else if (profile.kind === "agent-platform" && profile.vertexConfig) {
-			if (profile.vertexConfig.project) {
-				env.GOOGLE_CLOUD_PROJECT = profile.vertexConfig.project;
-			}
-			if (profile.vertexConfig.location) {
-				env.GOOGLE_CLOUD_LOCATION = profile.vertexConfig.location;
-			}
-		}
+		this.#applyProfileAuthEnv(profile, env, false);
+		this.#applyProcessKnobs(profile, options, args, env, true);
 
 		env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
 		assertCompliantAgyArgs(args);
 
 		return {
 			args,
+			env,
+			geminiDir,
+			appDataDir,
+			profileHome,
+		};
+	}
+
+	/**
+	 * Build subprocess environment for `agy models` discovery.
+	 * Unlike `buildUsageProbeEnv`, preserves `gemini-api-key` and `agent-platform`
+	 * credentials so `agy --output-format json models` works on metered profiles.
+	 */
+	buildModelDiscoveryEnv(
+		profile: AccountProfileWithKnobs,
+		options?: AgyProcessKnobs,
+	): ProfileEnvBuild {
+		const env: Record<string, string | undefined> = { ...this.#env };
+		let geminiDir: string | undefined;
+		let appDataDir: string | undefined;
+		let profileHome: string | undefined;
+
+		if (profile.storage === "isolated") {
+			const sanitizedId = validateProfileId(profile.id);
+			this.#validateIsolatedDirsContainment(sanitizedId);
+			profileHome = path.join(this.#profilesDir, sanitizedId);
+			geminiDir = path.join(profileHome, ".gemini");
+			appDataDir = path.join(geminiDir, AGY_APP_DATA_DIR_NAME);
+
+			for (const key of ISOLATED_PROFILE_SCRUB_ENV_KEYS) {
+				delete env[key];
+			}
+
+			env.HOME = profileHome;
+			if (this.#platform === "linux") {
+				env.SSH_TTY = `omp-profile-${sanitizedId}`;
+				env.DBUS_SESSION_BUS_ADDRESS = `unix:path=/nonexistent/omp-${sanitizedId}`;
+			}
+		}
+
+		this.#applyProfileAuthEnv(profile, env, true);
+		this.#applyProcessKnobs(profile, options, [], env, false);
+
+		env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
+
+		return {
+			args: [],
 			env,
 			geminiDir,
 			appDataDir,
@@ -899,9 +999,307 @@ export class ProfileStore {
 		};
 	}
 
+	/**
+	 * Run official `agy conversations <list|compact|clean>` inside the profile's
+	 * isolated environment. Enforces `--dry-run` by default for `compact`/`clean`
+	 * unless `{ confirm: true }` is explicitly passed, serializes per profile
+	 * (`#1884` safe), and redacts all output.
+	 */
+	async runConversationsCommand(
+		profileId: string,
+		subcommand: ConversationsSubcommand,
+		options: RunConversationsCommandOptions,
+	): Promise<ConversationsCommandResult> {
+		if (!VALID_CONVERSATIONS_SUBCOMMANDS.has(subcommand)) {
+			throw new Error(`Unsupported conversations subcommand "${String(subcommand)}". Expected list, compact, or clean.`);
+		}
+
+		const profile = this.getProfile(profileId);
+		if (!profile) {
+			throw new Error(`Unknown Antigravity profile "${profileId}".`);
+		}
+
+		const probeEnv = this.buildUsageProbeEnv(profile);
+		const args: string[] = ["conversations", subcommand];
+		let dryRun = false;
+
+		if (subcommand === "list") {
+			if (typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit >= 0) {
+				args.push("--limit", String(Math.floor(options.limit)));
+			}
+			if (options.sort === "size" || options.sort === "age") {
+				args.push("--sort", options.sort);
+			}
+		} else if (subcommand === "compact") {
+			dryRun = options.confirm !== true;
+			args.push(dryRun ? "--dry-run" : "--yes");
+			if (options.undo === true) {
+				args.push("--undo");
+			}
+			if (options.deleteBackups === true) {
+				args.push("--delete-backups");
+			}
+			appendValidatedConversationIds(args, options.ids);
+		} else {
+			dryRun = options.confirm !== true;
+			args.push(dryRun ? "--dry-run" : "--yes");
+			if (
+				typeof options.keepRecent === "number" &&
+				Number.isFinite(options.keepRecent) &&
+				options.keepRecent >= 0
+			) {
+				args.push("--keep-recent", String(Math.floor(options.keepRecent)));
+			}
+			if (typeof options.minSize === "string" && options.minSize.trim().length > 0) {
+				const minSize = options.minSize.trim();
+				if (!SAFE_MIN_SIZE_RE.test(minSize)) {
+					throw new Error(`Invalid minSize "${minSize}": expected size value like "50MB" or "1GB".`);
+				}
+				args.push("--min-size", minSize);
+			}
+			if (typeof options.olderThan === "string" && options.olderThan.trim().length > 0) {
+				const olderThan = options.olderThan.trim();
+				if (!SAFE_DURATION_RE.test(olderThan)) {
+					throw new Error(`Invalid olderThan "${olderThan}": expected duration like "30d", "2w", or "24h".`);
+				}
+				args.push("--older-than", olderThan);
+			}
+			appendValidatedConversationIds(args, options.ids);
+		}
+
+		assertCompliantAgyArgs(args);
+
+		const timeoutMs =
+			typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+				? options.timeoutMs
+				: DEFAULT_CONVERSATIONS_TIMEOUT_MS;
+		const runner = options.runner ?? createBunAgyCommandRunner();
+
+		return await this.#serializeProfileConversations(profile.id, async () => {
+			const res = await runner.exec(options.binaryPath, args, {
+				env: probeEnv.env,
+				timeoutMs,
+				signal: options.signal,
+			});
+			return {
+				ok: res.exitCode === 0,
+				subcommand,
+				dryRun,
+				exitCode: res.exitCode,
+				stdout: redactSecrets(res.stdout),
+				stderr: redactSecrets(res.stderr),
+			};
+		});
+	}
+
+	/**
+	 * Read-only `agy remote-control status` check with bounded timeout.
+	 * Never starts, stops, or mutates the remote-control daemon.
+	 */
+	async runRemoteControlStatus(
+		profileId: string,
+		options: RunRemoteControlStatusOptions,
+	): Promise<RemoteControlStatusResult> {
+		const profile = this.getProfile(profileId);
+		if (!profile) {
+			throw new Error(`Unknown Antigravity profile "${profileId}".`);
+		}
+
+		const probeEnv = this.buildUsageProbeEnv(profile);
+		const args = ["remote-control", "status"];
+		assertCompliantAgyArgs(args);
+
+		const timeoutMs =
+			typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+				? Math.min(options.timeoutMs, MAX_REMOTE_CONTROL_TIMEOUT_MS)
+				: DEFAULT_REMOTE_CONTROL_TIMEOUT_MS;
+		const runner = options.runner ?? createBunAgyCommandRunner();
+
+		const res = await runner.exec(options.binaryPath, args, {
+			env: probeEnv.env,
+			timeoutMs,
+			signal: options.signal,
+		});
+
+		const stdout = redactSecrets(res.stdout);
+		const stderr = redactSecrets(res.stderr);
+		const combined = `${stdout}\n${stderr}`;
+
+		let status: RemoteControlStatusResult["status"] = "unknown";
+		if (/\b(?:inactive|not running|stopped|disabled)\b/i.test(combined)) {
+			status = "inactive";
+		} else if (res.exitCode === 0 && /\b(?:active|running|connected|online)\b/i.test(combined)) {
+			status = "active";
+		}
+
+		return {
+			ok: res.exitCode === 0,
+			active: status === "active",
+			status,
+			exitCode: res.exitCode,
+			stdout,
+			stderr,
+		};
+	}
+
 	// ========================================================================
 	// Private Helpers
 	// ========================================================================
+
+	#applyProfileAuthEnv(
+		profile: AccountProfile,
+		env: Record<string, string | undefined>,
+		scrubAmbientKeysForOAuth: boolean,
+	): void {
+		if (profile.authMethod === "gemini-api-key" || profile.kind === "gemini-api-key") {
+			delete env.GEMINI_API_KEY;
+			delete env.GOOGLE_API_KEY;
+			delete env.GOOGLE_APPLICATION_CREDENTIALS;
+			const envVarName = profile.apiKeyEnvVar?.trim() || "GEMINI_API_KEY";
+			this.#assertValidApiKeyEnvVar(envVarName);
+			const resolvedKey = this.#env[envVarName];
+			if (!resolvedKey || resolvedKey.trim().length === 0) {
+				throw new Error(
+					`Antigravity profile "${profile.id}" uses authMethod "gemini-api-key", but environment variable "${envVarName}" is unset or empty. Export ${envVarName} in your environment before running this profile.`,
+				);
+			}
+			env.GEMINI_API_KEY = resolvedKey;
+			return;
+		}
+
+		if (profile.authMethod === "agent-platform" || profile.kind === "agent-platform") {
+			// Restore Vertex/ADC credentials from base env even on isolated profiles
+			// while keeping unrelated API keys, GNOME keyring, and XDG dirs scrubbed.
+			if (this.#env.GOOGLE_APPLICATION_CREDENTIALS && this.#env.GOOGLE_APPLICATION_CREDENTIALS.trim().length > 0) {
+				env.GOOGLE_APPLICATION_CREDENTIALS = this.#env.GOOGLE_APPLICATION_CREDENTIALS;
+			}
+			if (this.#env.AGY_ADC_AUTH && this.#env.AGY_ADC_AUTH.trim().length > 0) {
+				env.AGY_ADC_AUTH = this.#env.AGY_ADC_AUTH;
+			}
+			const project = profile.vertexConfig?.project?.trim() || this.#env.GOOGLE_CLOUD_PROJECT?.trim();
+			if (project) {
+				env.GOOGLE_CLOUD_PROJECT = project;
+			}
+			const location = profile.vertexConfig?.location?.trim() || this.#env.GOOGLE_CLOUD_LOCATION?.trim();
+			if (location) {
+				env.GOOGLE_CLOUD_LOCATION = location;
+			}
+			return;
+		}
+
+		if (scrubAmbientKeysForOAuth) {
+			delete env.GEMINI_API_KEY;
+			delete env.GOOGLE_API_KEY;
+		}
+	}
+
+	#applyProcessKnobs(
+		profile: AccountProfileWithKnobs,
+		options: AgyProcessKnobs | undefined,
+		args: string[],
+		env: Record<string, string | undefined>,
+		includeCliFlags: boolean,
+	): void {
+		const configKnobs = this.#readTopLevelKnobsIfExists();
+		const profileNestedKnobs = profile.processKnobs;
+
+		const sandbox =
+			options?.sandbox ??
+			profile.sandbox ??
+			profileNestedKnobs?.sandbox ??
+			configKnobs.sandbox ??
+			parseTruthyEnvFlag(this.#env.OMP_ANTIGRAVITY_SANDBOX);
+		const disableTelemetry =
+			options?.disableTelemetry ??
+			profile.disableTelemetry ??
+			profileNestedKnobs?.disableTelemetry ??
+			configKnobs.disableTelemetry ??
+			parseTruthyEnvFlag(this.#env.OMP_ANTIGRAVITY_DISABLE_TELEMETRY);
+		const autoCompactOverride =
+			options?.autoCompactOverride ??
+			profile.autoCompactOverride ??
+			profileNestedKnobs?.autoCompactOverride ??
+			configKnobs.autoCompactOverride;
+		const disableEmbeddedRipgrep =
+			options?.disableEmbeddedRipgrep ??
+			profile.disableEmbeddedRipgrep ??
+			profileNestedKnobs?.disableEmbeddedRipgrep ??
+			configKnobs.disableEmbeddedRipgrep;
+		const hideAccountInfo =
+			options?.hideAccountInfo ??
+			profile.hideAccountInfo ??
+			profileNestedKnobs?.hideAccountInfo ??
+			configKnobs.hideAccountInfo;
+
+		if (includeCliFlags) {
+			if (sandbox === true) {
+				args.push("--sandbox");
+			}
+			if (disableTelemetry === true) {
+				args.push("--disable-telemetry");
+			}
+		}
+
+		if (typeof autoCompactOverride === "string" && autoCompactOverride.trim().length > 0) {
+			const trimmed = autoCompactOverride.trim();
+			if (!SAFE_AUTO_COMPACT_RE.test(trimmed)) {
+				throw new Error(
+					`Invalid autoCompactOverride "${redactSecrets(trimmed)}": expected a token count or percentage such as "700000", "800K", "0.5M", or "80%".`,
+				);
+			}
+			env.AGY_CLI_AUTO_COMPACT_OVERRIDE = trimmed;
+		}
+
+		if (disableEmbeddedRipgrep === true) {
+			env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = "true";
+		} else if (disableEmbeddedRipgrep === false) {
+			delete env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP;
+		}
+
+		if (hideAccountInfo === true) {
+			env.AGY_CLI_HIDE_ACCOUNT_INFO = "true";
+		} else if (hideAccountInfo === false) {
+			delete env.AGY_CLI_HIDE_ACCOUNT_INFO;
+		}
+	}
+
+	#readTopLevelKnobsIfExists(): AgyProcessKnobs {
+		if (!fs.existsSync(this.#configPath)) {
+			return {};
+		}
+		try {
+			const parsed = JSON.parse(fs.readFileSync(this.#configPath, "utf8")) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return {};
+			}
+			const record = parsed as Record<string, unknown>;
+			const nested =
+				record.processKnobs && typeof record.processKnobs === "object" && !Array.isArray(record.processKnobs)
+					? extractValidatedKnobs(record.processKnobs as Record<string, unknown>, false)
+					: {};
+			const flat = extractValidatedKnobs(record, false);
+			return { ...nested, ...flat };
+		} catch {
+			return {};
+		}
+	}
+
+	async #serializeProfileConversations<T>(profileId: string, task: () => Promise<T>): Promise<T> {
+		const prev = this.#conversationsQueues.get(profileId) ?? Promise.resolve();
+		const next = prev.then(task, task);
+		const tracked = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#conversationsQueues.set(profileId, tracked);
+		try {
+			return await next;
+		} finally {
+			if (this.#conversationsQueues.get(profileId) === tracked) {
+				this.#conversationsQueues.delete(profileId);
+			}
+		}
+	}
 
 	#createDefaultConfig(): ProfilesConfigFile {
 		return {
@@ -931,13 +1329,15 @@ export class ProfileStore {
 		};
 	}
 
-	#normalizeConfig(raw: unknown): ProfilesConfigFile {
+	#normalizeConfig(raw: unknown): ProfilesConfigWithKnobs {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 			throw new Error(`Invalid profiles configuration at ${this.#configPath}: expected JSON object.`);
 		}
 		const obj = raw as Record<string, unknown>;
 		const rawProfiles = Array.isArray(obj.profiles) ? obj.profiles : [];
-		const profiles: AccountProfile[] = rawProfiles.map(entry => this.#sanitizeProfile(entry as AccountProfile));
+		const profiles: AccountProfileWithKnobs[] = rawProfiles.map(entry =>
+			this.#sanitizeProfile(entry as AccountProfileWithKnobs, false),
+		);
 		const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
 		const rules: RoutingRule[] = rawRules.map(entry => this.#sanitizeRule(entry as RoutingRule));
 		const defaultProfileId =
@@ -949,6 +1349,13 @@ export class ProfileStore {
 			obj.stepDisplay === "inline" || obj.stepDisplay === "cards" || obj.stepDisplay === "off"
 				? obj.stepDisplay
 				: "inline";
+
+		const knobs = extractValidatedKnobs(obj, false);
+		const nestedKnobs =
+			obj.processKnobs && typeof obj.processKnobs === "object" && !Array.isArray(obj.processKnobs)
+				? extractValidatedKnobs(obj.processKnobs as Record<string, unknown>, false)
+				: undefined;
+		const hasNestedKnobs = nestedKnobs !== undefined && Object.keys(nestedKnobs).length > 0;
 
 		return {
 			version: 1,
@@ -965,14 +1372,16 @@ export class ProfileStore {
 					? obj.inactivityTimeoutMin
 					: 0,
 			stepDisplay,
+			...knobs,
+			...(hasNestedKnobs ? { processKnobs: nestedKnobs } : {}),
 		};
 	}
 
-	#sanitizeConfigForDisk(config: ProfilesConfigFile): ProfilesConfigFile {
+	#sanitizeConfigForDisk(config: ProfilesConfigWithKnobs): ProfilesConfigWithKnobs {
 		const seenIds = new Set<string>();
-		const profiles: AccountProfile[] = [];
+		const profiles: AccountProfileWithKnobs[] = [];
 		for (const profile of config.profiles) {
-			const clean = this.#sanitizeProfile(profile);
+			const clean = this.#sanitizeProfile(profile as AccountProfileWithKnobs);
 			if (seenIds.has(clean.id)) {
 				throw new Error(`Duplicate profile id "${clean.id}" in profiles configuration.`);
 			}
@@ -982,6 +1391,12 @@ export class ProfileStore {
 
 		const rules: RoutingRule[] = (config.rules ?? []).map(rule => this.#sanitizeRule(rule));
 		const defaultProfileId = config.defaultProfileId ? validateProfileId(config.defaultProfileId) : DEFAULT_PROFILE_ID;
+		const knobs = extractValidatedKnobs(config as unknown as Record<string, unknown>, true);
+		const nestedKnobs =
+			config.processKnobs && typeof config.processKnobs === "object" && !Array.isArray(config.processKnobs)
+				? extractValidatedKnobs(config.processKnobs as unknown as Record<string, unknown>, true)
+				: undefined;
+		const hasNestedKnobs = nestedKnobs !== undefined && Object.keys(nestedKnobs).length > 0;
 
 		return {
 			version: 1,
@@ -992,10 +1407,12 @@ export class ProfileStore {
 			silenceWarningMs: config.silenceWarningMs ?? 600_000,
 			inactivityTimeoutMin: config.inactivityTimeoutMin ?? 0,
 			stepDisplay: config.stepDisplay ?? "inline",
+			...knobs,
+			...(hasNestedKnobs ? { processKnobs: nestedKnobs } : {}),
 		};
 	}
 
-	#sanitizeProfile(profile: AccountProfile): AccountProfile {
+	#sanitizeProfile(profile: AccountProfileWithKnobs, strictKnobs = true): AccountProfileWithKnobs {
 		if (!profile || typeof profile !== "object") {
 			throw new Error("Invalid profile record: expected object.");
 		}
@@ -1039,7 +1456,7 @@ export class ProfileStore {
 			}
 		}
 
-		const out: AccountProfile = {
+		const out: AccountProfileWithKnobs = {
 			id,
 			label,
 			kind: profile.kind,
@@ -1066,6 +1483,25 @@ export class ProfileStore {
 		}
 		if (typeof profile.createdAt === "string" && profile.createdAt.trim()) {
 			out.createdAt = profile.createdAt.trim();
+		}
+
+		const profileKnobs = extractValidatedKnobs(profile as unknown as Record<string, unknown>, strictKnobs);
+		if (profileKnobs.sandbox !== undefined) out.sandbox = profileKnobs.sandbox;
+		if (profileKnobs.disableTelemetry !== undefined) out.disableTelemetry = profileKnobs.disableTelemetry;
+		if (profileKnobs.autoCompactOverride !== undefined) out.autoCompactOverride = profileKnobs.autoCompactOverride;
+		if (profileKnobs.disableEmbeddedRipgrep !== undefined) {
+			out.disableEmbeddedRipgrep = profileKnobs.disableEmbeddedRipgrep;
+		}
+		if (profileKnobs.hideAccountInfo !== undefined) out.hideAccountInfo = profileKnobs.hideAccountInfo;
+
+		if (profile.processKnobs && typeof profile.processKnobs === "object" && !Array.isArray(profile.processKnobs)) {
+			const nested = extractValidatedKnobs(
+				profile.processKnobs as unknown as Record<string, unknown>,
+				strictKnobs,
+			);
+			if (Object.keys(nested).length > 0) {
+				out.processKnobs = nested;
+			}
 		}
 
 		return out;
@@ -1222,6 +1658,48 @@ export class ProfileStore {
 
 function sanitizeDisplayMetadata(value: string): string {
 	return redactSecrets(value).replace(EMAIL_RE, "<redacted-email>");
+}
+
+function parseTruthyEnvFlag(value: string | undefined): boolean | undefined {
+	if (value === undefined) return undefined;
+	const lower = value.trim().toLowerCase();
+	if (lower === "1" || lower === "true" || lower === "yes") return true;
+	if (lower === "0" || lower === "false" || lower === "no") return false;
+	return undefined;
+}
+
+function extractValidatedKnobs(raw: Record<string, unknown>, strict: boolean): AgyProcessKnobs {
+	const out: AgyProcessKnobs = {};
+	if (typeof raw.sandbox === "boolean") out.sandbox = raw.sandbox;
+	if (typeof raw.disableTelemetry === "boolean") out.disableTelemetry = raw.disableTelemetry;
+	if (typeof raw.disableEmbeddedRipgrep === "boolean") {
+		out.disableEmbeddedRipgrep = raw.disableEmbeddedRipgrep;
+	}
+	if (typeof raw.hideAccountInfo === "boolean") out.hideAccountInfo = raw.hideAccountInfo;
+	if (typeof raw.autoCompactOverride === "string" && raw.autoCompactOverride.trim().length > 0) {
+		const trimmed = raw.autoCompactOverride.trim();
+		if (SAFE_AUTO_COMPACT_RE.test(trimmed)) {
+			out.autoCompactOverride = trimmed;
+		} else if (strict) {
+			throw new Error(
+				`Invalid autoCompactOverride "${redactSecrets(trimmed)}": expected a token count or percentage such as "700000", "800K", "0.5M", or "80%".`,
+			);
+		}
+	}
+	return out;
+}
+
+function appendValidatedConversationIds(args: string[], ids: readonly string[] | undefined): void {
+	if (!ids || ids.length === 0) return;
+	for (const rawId of ids) {
+		const trimmed = rawId.trim();
+		if (!SAFE_CONVERSATION_ID_RE.test(trimmed)) {
+			throw new Error(
+				`Invalid conversation id "${redactSecrets(rawId)}": must be alphanumeric without leading dashes or whitespace.`,
+			);
+		}
+		args.push(trimmed);
+	}
 }
 
 function extractPidFromLockFile(filename: string, fullPath: string): number | undefined {

@@ -1001,4 +1001,147 @@ describe("AccountRouter", () => {
 		};
 		expect(persisted.sessionPins.map(p => p.sessionId)).toEqual(["main-sess-1"]);
 	});
+
+	test("multi-process mtime/size merge syncs sibling 429/403/401 cooldowns and pins on selectProfile, getCooldowns, getSessionPin, and inspectEffectiveRule", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock, [
+			{
+				id: "work-rule",
+				match: { projectRoot: "/work/shared" },
+				profileId: "work",
+				overflow: ["personal"],
+			},
+		]);
+
+		// Two concurrent OMP processes share router-state.json.
+		const procA = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+		const procB = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// Initial state: procB sees "work" as healthy.
+		expect(procB.getCooldowns("work")).toEqual([]);
+		expect(procB.getSessionPin("sess-shared")).toBeUndefined();
+
+		// Sibling procA hits 429 on "work" + pins "sess-shared" to "personal", then saves.
+		const resetAt = fakeClock.clock.now() + 300_000;
+		procA.recordError(
+			"work",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Sibling 429 cooldown",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: resetAt,
+			},
+			"gemini",
+		);
+		procA.pinSession("sess-shared", "personal");
+		procA.saveState();
+
+		// Without calling loadState() or saveState(), procB immediately sees:
+		// 1. Sibling pin in getSessionPin & inspectEffectiveRule
+		expect(procB.getSessionPin("sess-shared")?.profileId).toBe("personal");
+		expect(procB.getSessionPin("sess-shared")?.explicit).toBe(true);
+		const inspected = procB.inspectEffectiveRule({
+			sessionId: "sess-shared",
+			cwd: "/work/shared",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(inspected.source).toBe("explicit_pin");
+		expect(inspected.primaryProfileId).toBe("personal");
+
+		// 2. Sibling 429 cooldown in getCooldowns
+		const syncedCd = procB.getCooldowns("work").find(cd => cd.scope === "counter:gemini");
+		expect(syncedCd?.state).toBe("cooldown_timed");
+		expect(syncedCd?.untilMs).toBe(resetAt);
+
+		// 3. Sibling 429 cooldown respected immediately by selectProfile (overflows to "personal")
+		const routed = await procB.selectProfile({
+			cwd: "/work/shared",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(routed.ok).toBe(true);
+		if (routed.ok) {
+			expect(routed.profile.id).toBe("personal");
+			expect(routed.reason).toBe("overflow");
+			expect(routed.overflowFrom).toBe("work");
+		}
+
+		// 4. Sibling 403 ToS violation blocks rotation immediately in procB (non-rotatable)
+		fakeClock.advance(1_000);
+		procA.recordError(
+			"personal",
+			classifyAgyError("403 TOS_VIOLATION: suspended", 403, fakeClock.clock.now()),
+			"gemini",
+		);
+		procA.saveState();
+
+		const tosBlocked = await procB.selectProfile({
+			sessionId: "sess-shared",
+			cwd: "/work/shared",
+			modelId: "gemini-4-neon",
+			modelFamily: "gemini",
+		});
+		expect(tosBlocked.ok).toBe(false);
+
+		// 5. Sibling 401 auth_required blocks immediately in procB
+		fakeClock.advance(1_000);
+		procA.recordError(
+			"default",
+			classifyAgyError("401 UNAUTHENTICATED", 401, fakeClock.clock.now()),
+			"gemini",
+		);
+		procA.saveState();
+
+		const authEntry = procB.getCooldowns("default").find(cd => cd.scope === "auth");
+		expect(authEntry?.state).toBe("auth_required");
+	});
+
+	test("releaseHalfOpenProbe clears in-flight half_open lock on aborted/timed-out turns (family-scoped and wildcard)", async () => {
+		const rootDir = makeTempDir();
+		const fakeClock = makeFakeClock();
+		const store = setupProfiles(rootDir, fakeClock.clock);
+		const router = new AccountRouter({ profileStore: store, clock: fakeClock.clock, random: () => 0.5 });
+
+		// Put both gemini and 3p counters into 30s cooldown, then expire into half_open.
+		for (const family of ["gemini", "3p"] as const) {
+			router.recordError(
+				"default",
+				{
+					kind: "rate_limit",
+					status: 429,
+					code: "RESOURCE_EXHAUSTED",
+					message: "429",
+					retryable: true,
+					rotatable: true,
+				},
+				family,
+			);
+		}
+		fakeClock.advance(30_000);
+
+		// Claim both half-open probes.
+		const pGem = await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" });
+		const p3p = await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" });
+		expect(pGem.ok).toBe(true);
+		expect(p3p.ok).toBe(true);
+
+		// Both are blocked while in flight.
+		expect((await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" })).ok).toBe(false);
+		expect((await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" })).ok).toBe(false);
+
+		// Family-scoped release unlocks ONLY gemini, leaving 3p probe lock intact.
+		router.releaseHalfOpenProbe("default", "gemini");
+		expect((await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" })).ok).toBe(false);
+		expect((await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" })).ok).toBe(true);
+
+		// Wildcard release (no family) unlocks all in-flight probes for the profile.
+		router.releaseHalfOpenProbe("default");
+		expect((await router.selectProfile({ modelId: "gemini-4-neon", modelFamily: "gemini" })).ok).toBe(true);
+		expect((await router.selectProfile({ modelId: "claude-opus-5-5", modelFamily: "3p" })).ok).toBe(true);
+	});
 });

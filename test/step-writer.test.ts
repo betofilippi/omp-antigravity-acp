@@ -303,4 +303,246 @@ describe("StepWriter", () => {
 			expect(lastEv.reason).toBe("aborted");
 		}
 	});
+
+	test("falls back to contextTokens when turnUsage is missing or reports 0 input/total without cumulative inflation", () => {
+		// 1. Missing turnUsage (only usage_update contextTokens emitted)
+		const missingTurnStream = createLocalAssistantMessageEventStream();
+		const missingTurnWriter = new StepWriter({
+			stream: missingTurnStream,
+			model: TEST_MODEL,
+			billingClass: "subscription",
+		});
+		missingTurnWriter.usage(12_000);
+		missingTurnWriter.usage(18_500); // Must replace, NEVER sum to 30_500
+		missingTurnWriter.usage(18_500, undefined);
+		const missingTurnMsg = missingTurnWriter.finish("stop");
+		expect(missingTurnMsg.usage).toEqual({
+			input: 18_500,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 18_500,
+			contextTokens: 18_500,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+
+		// 2. turnUsage reports inputTokens === 0 & totalTokens === 0 while usage_update gave contextTokens
+		const zeroInputStream = createLocalAssistantMessageEventStream();
+		const zeroInputWriter = new StepWriter({
+			stream: zeroInputStream,
+			model: TEST_MODEL,
+			billingClass: "subscription",
+		});
+		zeroInputWriter.usage(22_400);
+		zeroInputWriter.usage(undefined, {
+			inputTokens: 0,
+			outputTokens: 600,
+			totalTokens: 0,
+			thoughtTokens: 150,
+		});
+		const zeroInputMsg = zeroInputWriter.finish("stop");
+		expect(zeroInputMsg.usage).toEqual({
+			input: 22_400,
+			output: 600,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 23_000,
+			contextTokens: 22_400,
+			reasoningTokens: 150,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+
+		// 3. 100% cache-read hit (inputTokens === 0, cachedReadTokens > 0, totalTokens === 0) does NOT double-count contextTokens
+		const cacheHitStream = createLocalAssistantMessageEventStream();
+		const cacheHitWriter = new StepWriter({
+			stream: cacheHitStream,
+			model: TEST_MODEL,
+			billingClass: "subscription",
+		});
+		cacheHitWriter.usage(15_000, {
+			inputTokens: 0,
+			outputTokens: 300,
+			cachedReadTokens: 12_000,
+			totalTokens: 0,
+		});
+		const cacheHitMsg = cacheHitWriter.finish("stop");
+		expect(cacheHitMsg.usage).toEqual({
+			input: 0,
+			output: 300,
+			cacheRead: 12_000,
+			cacheWrite: 0,
+			totalTokens: 12_300,
+			contextTokens: 15_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+	});
+
+	test("computes accurate USD cost via meteredRateCard for metered billing while subscription always stays $0.00", () => {
+		const rateCard = {
+			input: 2.5,
+			output: 15.0,
+			cacheRead: 0.25,
+			cacheWrite: 3.0,
+		};
+
+		// Metered profile with zero-cost catalog model + explicit meteredRateCard
+		const meteredStream = createLocalAssistantMessageEventStream();
+		const meteredWriter = new StepWriter({
+			stream: meteredStream,
+			model: TEST_MODEL,
+			billingClass: "metered",
+			meteredRateCard: rateCard,
+		});
+		meteredWriter.usage(50_000);
+		meteredWriter.usage(60_000, {
+			inputTokens: 100_000,
+			outputTokens: 20_000,
+			cachedReadTokens: 400_000,
+			cachedWriteTokens: 50_000,
+		});
+		const meteredMsg = meteredWriter.finish("stop");
+		expect(meteredMsg.usage.cost.input).toBeCloseTo(0.25, 8);
+		expect(meteredMsg.usage.cost.output).toBeCloseTo(0.3, 8);
+		expect(meteredMsg.usage.cost.cacheRead).toBeCloseTo(0.1, 8);
+		expect(meteredMsg.usage.cost.cacheWrite).toBeCloseTo(0.15, 8);
+		expect(meteredMsg.usage.cost.total).toBeCloseTo(0.8, 8);
+
+		// Subscription profile MUST remain $0.00 even when meteredRateCard & non-zero model.cost are passed
+		const subStream = createLocalAssistantMessageEventStream();
+		const subWriter = new StepWriter({
+			stream: subStream,
+			model: { ...TEST_MODEL, cost: rateCard },
+			billingClass: "subscription",
+			meteredRateCard: rateCard,
+		});
+		subWriter.usage(60_000, {
+			inputTokens: 100_000,
+			outputTokens: 20_000,
+			cachedReadTokens: 400_000,
+			cachedWriteTokens: 50_000,
+		});
+		const subMsg = subWriter.finish("stop");
+		expect(subMsg.usage.cost).toEqual({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			total: 0,
+		});
+	});
+
+	test("nativeToolProgress and in_progress nativeToolStep emit deduplicated • indicators without duplicating completed cards", () => {
+		// 1. Inline mode: nativeToolProgress -> duplicate progress -> completed -> duplicate completed -> late progress
+		const inlineStream = createLocalAssistantMessageEventStream();
+		const inlineWriter = new StepWriter({
+			stream: inlineStream,
+			model: TEST_MODEL,
+			stepDisplay: "inline",
+		});
+
+		inlineWriter.nativeToolProgress({
+			toolCallId: "tc-edit-1",
+			title: "edit_file",
+			toolKind: "edit",
+			status: "in_progress",
+			locations: [{ path: "src/index.ts", line: 10 }],
+		});
+		// Second in-progress update for the same toolCallId must be deduplicated
+		inlineWriter.nativeToolProgress({
+			toolCallId: "tc-edit-1",
+			title: "edit_file",
+			toolKind: "edit",
+			status: "running",
+			locations: [{ path: "src/index.ts", line: 10 }],
+		});
+		// Also via nativeToolStep with status: "in_progress" for a second tool
+		inlineWriter.nativeToolStep({
+			toolCallId: "tc-cmd-2",
+			title: "run_command",
+			toolKind: "execute",
+			status: "in_progress",
+			output: "ignored intermediate output",
+		});
+		// Terminal completions
+		inlineWriter.nativeToolStep({
+			toolCallId: "tc-edit-1",
+			title: "edit_file",
+			toolKind: "edit",
+			status: "completed",
+			diff: "@@ -1 +1 @@\n-old\n+new",
+			locations: [{ path: "src/index.ts", line: 10 }],
+		});
+		// Duplicate terminal update must NOT duplicate the final card
+		inlineWriter.nativeToolStep({
+			toolCallId: "tc-edit-1",
+			title: "edit_file",
+			toolKind: "edit",
+			status: "completed",
+			diff: "@@ -1 +1 @@\n-old\n+new",
+			locations: [{ path: "src/index.ts", line: 10 }],
+		});
+		// Late progress after completion must be ignored
+		inlineWriter.nativeToolProgress({
+			toolCallId: "tc-edit-1",
+			title: "edit_file",
+			toolKind: "edit",
+			status: "in_progress",
+		});
+		inlineWriter.nativeToolStep({
+			toolCallId: "tc-cmd-2",
+			title: "run_command",
+			toolKind: "execute",
+			status: "completed",
+			output: "all tests passed",
+		});
+
+		const inlineMsg = inlineWriter.finish("stop", {
+			profileId: "default",
+			profileHash: "h1",
+			billingClass: "subscription",
+			modelSlug: "gemini-4-neon-high",
+		});
+		const thinkingBlock = inlineMsg.content.find(b => b.type === "thinking");
+		expect(thinkingBlock?.type).toBe("thinking");
+		if (thinkingBlock && thinkingBlock.type === "thinking") {
+			const bulletEditMatches = thinkingBlock.thinking.match(/• edit_file \(src\/index\.ts:10\)/g) ?? [];
+			const doneEditMatches = thinkingBlock.thinking.match(/✓ edit_file \(src\/index\.ts:10\)/g) ?? [];
+			expect(bulletEditMatches.length).toBe(1);
+			expect(doneEditMatches.length).toBe(1);
+			expect(thinkingBlock.thinking).toContain("• run_command");
+			expect(thinkingBlock.thinking).not.toContain("ignored intermediate output");
+			expect(thinkingBlock.thinking).toContain("✓ run_command\nall tests passed");
+		}
+		expect(inlineMsg.providerPayload?.nativeFileOps).toEqual([{ kind: "edit", path: "src/index.ts" }]);
+
+		// 2. Cards mode formats [• ...] and stepDisplay="off" suppresses all output while still recording nativeFileOps
+		const cardsStream = createLocalAssistantMessageEventStream();
+		const cardsWriter = new StepWriter({ stream: cardsStream, model: TEST_MODEL, stepDisplay: "cards" });
+		cardsWriter.nativeToolProgress({
+			toolCallId: "tc-card-1",
+			title: "read_file",
+			locations: [{ path: "src/a.ts" }],
+		});
+		const cardsMsg = cardsWriter.finish("stop");
+		const cardsThinking = cardsMsg.content.find(b => b.type === "thinking");
+		expect(cardsThinking?.type === "thinking" ? cardsThinking.thinking : "").toContain("[• read_file (src/a.ts)]");
+
+		const offStream = createLocalAssistantMessageEventStream();
+		const offWriter = new StepWriter({ stream: offStream, model: TEST_MODEL, stepDisplay: "off" });
+		offWriter.nativeToolProgress({
+			toolCallId: "tc-off-1",
+			title: "write_file",
+			toolKind: "write",
+			locations: [{ path: "src/off.ts" }],
+		});
+		offWriter.text("Quiet result.");
+		const offMsg = offWriter.finish("stop", {
+			profileId: "default",
+			profileHash: "h1",
+			billingClass: "subscription",
+			modelSlug: "gemini-4-neon-high",
+		});
+		expect(offMsg.content).toEqual([{ type: "text", text: "Quiet result." }]);
+		expect(offMsg.providerPayload?.nativeFileOps).toEqual([{ kind: "write", path: "src/off.ts" }]);
+	});
 });

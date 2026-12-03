@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AcpClient } from "../src/core/acp-client.ts";
+import { AntigravityCapabilitiesService, BRIDGE_DELEGATION_TOOLS } from "../src/core/capabilities.ts";
 import {
 	AGY_DISABLE_AUTO_UPDATE_ENV_KEY,
 	AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
@@ -19,7 +21,14 @@ import {
 import { buildCompliantTurnPrompt } from "../src/core/context-sync.ts";
 import { filterAdditiveOmpTools } from "../src/core/mcp-bridge.ts";
 import { ProfileStore } from "../src/core/profiles.ts";
-import type { OmpContext, OmpToolSchema } from "../src/core/types.ts";
+import type {
+	AccountProfile,
+	AcpPermissionRequest,
+	AcpPermissionResponse,
+	AgyCommandRunner,
+	OmpContext,
+	OmpToolSchema,
+} from "../src/core/types.ts";
 
 function collectSourceFiles(dir: string): string[] {
 	const results: string[] = [];
@@ -280,6 +289,7 @@ describe("Google Antigravity ToS §6 Compliance Guardrails", () => {
 			"TOOL_PRIORITY_NOTE",
 			"oauth2.googleapis.com/token",
 			"@earendil-works/pi-tui",
+			"@oh-my-pi/pi-tui",
 		];
 
 		const violations: string[] = [];
@@ -293,5 +303,257 @@ describe("Google Antigravity ToS §6 Compliance Guardrails", () => {
 		}
 
 		expect(violations).toEqual([]);
+	});
+
+	test("declares zero external runtime dependencies in package.json", () => {
+		const pkgPath = path.resolve(import.meta.dir, "..", "package.json");
+		const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+			dependencies?: Record<string, string>;
+			optionalDependencies?: Record<string, string>;
+			peerDependencies?: Record<string, string>;
+		};
+		expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
+		expect(Object.keys(pkg.optionalDependencies ?? {})).toEqual([]);
+		expect(Object.keys(pkg.peerDependencies ?? {})).toEqual([]);
+	});
+
+	test("includes antigravity_browser in BRIDGE_DELEGATION_TOOLS and blocks self-recursion unconditionally", () => {
+		expect(BRIDGE_DELEGATION_TOOLS.has("antigravity_browser")).toBe(true);
+		expect(BRIDGE_DELEGATION_TOOLS.has("antigravity_inspect_media")).toBe(true);
+		expect(BRIDGE_DELEGATION_TOOLS.has("antigravity_research")).toBe(true);
+		expect(BRIDGE_DELEGATION_TOOLS.has("antigravity_workflow")).toBe(true);
+
+		const filtered = filterAdditiveOmpTools(
+			[
+				{ name: "antigravity_browser", description: "Delegated browser" },
+				{ name: "ANTIGRAVITY_BROWSER", description: "Case variant" },
+				{ name: "antigravity_inspect_media", description: "Delegated media" },
+				{ name: "custom_safe_tool", description: "Allowed additive tool" },
+			],
+			{ allowExtraNames: new Set(["antigravity_browser", "ANTIGRAVITY_BROWSER"]) },
+		);
+		expect(filtered.map(t => t.name)).toEqual(["custom_safe_tool"]);
+	});
+
+	test("blocks outbound _meta.antigravity.systemPrompt structurally on ACP requests", async () => {
+		const client = new AcpClient({ binaryPath: "agy", cwd: "/tmp", env: {} });
+		await expect(
+			client.sessionNew({
+				cwd: "/tmp",
+				_meta: {
+					antigravity: {
+						systemPrompt: { append: "Injected harness prompt" },
+					},
+				} as unknown as Record<string, unknown>,
+			}),
+		).rejects.toThrow(/Compliance violation|systemPrompt/i);
+
+		await expect(
+			client.sessionPrompt({
+				sessionId: "sess-1",
+				prompt: [{ type: "text", text: "hi" }],
+				_meta: {
+					antigravity: {
+						system_prompt: "Injected snake_case prompt",
+					},
+				} as unknown as Record<string, unknown>,
+			}),
+		).rejects.toThrow(/Compliance violation|system_prompt|systemPrompt/i);
+	});
+
+	test("enforces --dry-run default on conversations compact and clean unless explicitly confirmed", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agy-conv-compliance-"));
+		try {
+			const store = new ProfileStore({ rootDir: tmpDir, platform: "linux", env: { HOME: tmpDir } });
+			const seenArgs: string[][] = [];
+			const runner: AgyCommandRunner = {
+				async exec(_bin, args) {
+					seenArgs.push([...args]);
+					return { exitCode: 0, stdout: "ok", stderr: "" };
+				},
+			};
+
+			const compactRes = await store.runConversationsCommand("default", "compact", {
+				binaryPath: "agy",
+				runner,
+			});
+			expect(compactRes.dryRun).toBe(true);
+			expect(seenArgs[0]).toContain("--dry-run");
+			expect(seenArgs[0]).not.toContain("--yes");
+
+			const cleanRes = await store.runConversationsCommand("default", "clean", {
+				binaryPath: "agy",
+				runner,
+				olderThan: "30d",
+			});
+			expect(cleanRes.dryRun).toBe(true);
+			expect(seenArgs[1]).toContain("--dry-run");
+			expect(seenArgs[1]).not.toContain("--yes");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("inspectMedia rejects empty-path read-only permission requests (reqPaths.length === 0)", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agy-media-compliance-"));
+		try {
+			const sampleAudio = path.join(tmpDir, "clip.mp3");
+			fs.writeFileSync(sampleAudio, Buffer.from("ID3dummy"));
+
+			let capturedDecision: AcpPermissionResponse | undefined;
+			const fakeProfile: AccountProfile = {
+				id: "default",
+				label: "Default",
+				kind: "agy-acp",
+				authMethod: "oauth-personal",
+				billingClass: "subscription",
+				storage: "default",
+				priority: 0,
+				enabled: true,
+			};
+
+			const capabilities = new AntigravityCapabilitiesService({
+				accountRouter: {
+					async selectProfile() {
+						return {
+							ok: true,
+							profile: fakeProfile,
+							profileHash: "hash-default",
+							reason: "default",
+							notifyUser: false,
+						};
+					},
+					recordSuccess() {},
+					recordError() {},
+				},
+				hostPool: {
+					async acquire(params) {
+						let permHandler: ((req: AcpPermissionRequest) => Promise<AcpPermissionResponse>) | undefined =
+							params.handlers?.onPermissionRequest ?? params.onPermissionRequest;
+						return {
+							profileId: fakeProfile.id,
+							bindSession(_id, handlers) {
+								if (handlers?.onPermissionRequest) permHandler = handlers.onPermissionRequest;
+								return () => {};
+							},
+							release() {},
+							client: {
+								async sessionNew() {
+									return { sessionId: "agy-media-1", configOptions: [] };
+								},
+								async sessionPrompt() {
+									capturedDecision = await permHandler?.({
+										sessionId: "agy-media-1",
+										toolCall: {
+											toolCallId: "tc-empty",
+											title: "Read arbitrary path",
+											kind: "read",
+											rawInput: {},
+											locations: [],
+										},
+										options: [
+											{ optionId: "allow", name: "Allow", kind: "allow_once" },
+											{ optionId: "reject", name: "Reject", kind: "reject_once" },
+										],
+									});
+									return { stopReason: "end_turn" };
+								},
+								async sessionCancel() {},
+								async sessionClose() {},
+							},
+						};
+					},
+					async applySessionConfig() {
+						return { configOptions: [] };
+					},
+				},
+			});
+
+			await capabilities.inspectMedia({ paths: [sampleAudio], cwd: tmpDir });
+			expect(capturedDecision).toBeDefined();
+			expect(capturedDecision?.outcome).not.toEqual({ outcome: "selected", optionId: "allow" });
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("treats 403 TOS_VIOLATION as strictly terminal (no retry, no rotation) in AntigravityCapabilitiesService", async () => {
+		const fakeProfile: AccountProfile = {
+			id: "default",
+			label: "Default",
+			kind: "agy-acp",
+			authMethod: "oauth-personal",
+			billingClass: "subscription",
+			storage: "default",
+			priority: 0,
+			enabled: true,
+		};
+
+		let selectCount = 0;
+		let promptCount = 0;
+		const recordedErrors: Array<{ kind: string; status: number; rotatable: boolean }> = [];
+		const notices: Array<{ level: string; message: string }> = [];
+
+		const capabilities = new AntigravityCapabilitiesService({
+			accountRouter: {
+				async selectProfile() {
+					selectCount += 1;
+					return {
+						ok: true,
+						profile: fakeProfile,
+						profileHash: "hash-default",
+						reason: "default",
+						notifyUser: false,
+					};
+				},
+				recordSuccess() {},
+				recordError(_profileId, err) {
+					recordedErrors.push({ kind: err.kind, status: err.status, rotatable: err.rotatable });
+				},
+			},
+			hostPool: {
+				async acquire(params) {
+					let updateHandler = params.handlers?.onSessionUpdate ?? params.onSessionUpdate;
+					return {
+						profileId: fakeProfile.id,
+						bindSession(_id, handlers) {
+							if (handlers?.onSessionUpdate) updateHandler = handlers.onSessionUpdate;
+							return () => {};
+						},
+						release() {},
+						client: {
+							async sessionNew() {
+								return { sessionId: "agy-tos-1", configOptions: [] };
+							},
+							async sessionPrompt() {
+								promptCount += 1;
+								updateHandler?.({
+									kind: "agent_message_chunk",
+									sessionId: "agy-tos-1",
+									text: "Notice: Antigravity access has been suspended due to TOS_VIOLATION.",
+								});
+								return { stopReason: "end_turn" };
+							},
+							async sessionCancel() {},
+							async sessionClose() {},
+						},
+					};
+				},
+				async applySessionConfig() {
+					return { configOptions: [] };
+				},
+			},
+			onNotice: (level, message) => {
+				notices.push({ level, message });
+			},
+		});
+
+		await expect(capabilities.runResearch({ query: "test tos terminal", cwd: "/tmp" })).rejects.toThrow(
+			/TOS_VIOLATION|suspended/i,
+		);
+		expect(selectCount).toBe(1);
+		expect(promptCount).toBe(1);
+		expect(recordedErrors).toEqual([{ kind: "tos_violation", status: 403, rotatable: false }]);
+		expect(notices.some(n => n.level === "error")).toBe(true);
 	});
 });

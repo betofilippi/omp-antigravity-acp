@@ -13,28 +13,36 @@
 
 import {
 	AcpClient,
+	AcpRpcError,
 	type AcpClientOptions,
 	type AcpSessionHandlers,
 } from "./acp-client.ts";
-import { redactSecrets } from "./compliance.ts";
+import { assertCompliantAgyArgs, redactSecrets } from "./compliance.ts";
 import { ProcessRegistry, defaultProcessRegistry } from "./process-cleanup.ts";
-import type {
-	AccountProfile,
-	AcpClientInfo,
-	AcpConfigOption,
-	AcpElicitationRequest,
-	AcpElicitationResponse,
-	AcpPermissionRequest,
-	AcpPermissionResponse,
-	AcpSessionInfo,
-	AcpSessionUpdate,
-	AgySessionMode,
-	BridgeLogger,
-	Effort,
+import {
+	normalizeAgyModeId,
+	type AccountProfile,
+	type AcpAvailableCommand,
+	type AcpClientInfo,
+	type AcpConfigOption,
+	type AcpElicitationRequest,
+	type AcpElicitationResponse,
+	type AcpPermissionRequest,
+	type AcpPermissionResponse,
+	type AcpSessionInfo,
+	type AcpSessionUpdate,
+	type AgyCanonicalSessionMode,
+	type AgyProcessKnobs,
+	type AgySessionMode,
+	type AgyTierInfo,
+	type BridgeLogger,
+	type Effort,
 } from "./types.ts";
 
 const DEFAULT_MAX_IN_FLIGHT = 4;
 const DEFAULT_IDLE_EVICT_MS = 5 * 60 * 1000;
+const MAX_CACHED_SESSION_META = 64;
+const MAX_BUFFERED_COMMANDS = 2_048;
 
 export interface AcpHostLease {
 	client: AcpClient;
@@ -57,6 +65,8 @@ export interface AcpHostPoolOptions {
 	clientInfo?: AcpClientInfo;
 	logger?: BridgeLogger;
 	processRegistry?: ProcessRegistry;
+	/** Optional compliant opt-in CLI/env knobs (`--sandbox`, `--disable-telemetry`, etc.). */
+	processKnobs?: AgyProcessKnobs;
 	buildProfileEnv: (profile: AccountProfile) => {
 		args: string[];
 		env: Record<string, string | undefined>;
@@ -136,6 +146,14 @@ interface SemaphoreWaiter {
 	onAbort?: () => void;
 }
 
+interface BufferedSessionMeta {
+	commands?: AcpAvailableCommand[];
+	title?: string;
+	updatedAt?: string;
+	pendingCommandsReplay?: boolean;
+	pendingInfoReplay?: boolean;
+}
+
 interface ProfileHostEntry {
 	profileId: string;
 	client?: AcpClient;
@@ -146,7 +164,9 @@ interface ProfileHostEntry {
 	maxInFlight: number;
 	waitQueue: SemaphoreWaiter[];
 	sessionHandlers: Map<string, AcpSessionHandlers>;
+	sessionMeta: Map<string, BufferedSessionMeta>;
 	ompToAgySession: Map<string, string>;
+	tierInfo?: AgyTierInfo;
 	idleTimer?: Timer;
 	startedAtMs?: number;
 	lastUsedAtMs?: number;
@@ -160,7 +180,40 @@ function createAbortError(message: string): Error {
 	return err;
 }
 
-function buildSpawnArgs(profileArgs: readonly string[], enableProcessPerSession: boolean): string[] {
+function cloneAvailableCommands(commands: readonly AcpAvailableCommand[]): AcpAvailableCommand[] {
+	return commands.map(cmd => ({
+		name: cmd.name,
+		...(cmd.description !== undefined ? { description: cmd.description } : {}),
+		...(cmd.input !== undefined
+			? { input: cmd.input.hint !== undefined ? { hint: cmd.input.hint } : {} }
+			: {}),
+	}));
+}
+
+function mergeProcessKnobs(
+	poolKnobs?: AgyProcessKnobs,
+	profileKnobs?: AgyProcessKnobs,
+): AgyProcessKnobs | undefined {
+	if (!poolKnobs && !profileKnobs) return undefined;
+	const merged: AgyProcessKnobs = {};
+	const sandbox = profileKnobs?.sandbox ?? poolKnobs?.sandbox;
+	if (sandbox !== undefined) merged.sandbox = sandbox;
+	const disableTelemetry = profileKnobs?.disableTelemetry ?? poolKnobs?.disableTelemetry;
+	if (disableTelemetry !== undefined) merged.disableTelemetry = disableTelemetry;
+	const autoCompactOverride = profileKnobs?.autoCompactOverride ?? poolKnobs?.autoCompactOverride;
+	if (autoCompactOverride !== undefined) merged.autoCompactOverride = autoCompactOverride;
+	const disableEmbeddedRipgrep = profileKnobs?.disableEmbeddedRipgrep ?? poolKnobs?.disableEmbeddedRipgrep;
+	if (disableEmbeddedRipgrep !== undefined) merged.disableEmbeddedRipgrep = disableEmbeddedRipgrep;
+	const hideAccountInfo = profileKnobs?.hideAccountInfo ?? poolKnobs?.hideAccountInfo;
+	if (hideAccountInfo !== undefined) merged.hideAccountInfo = hideAccountInfo;
+	return merged;
+}
+
+function buildSpawnArgs(
+	profileArgs: readonly string[],
+	enableProcessPerSession: boolean,
+	knobs?: AgyProcessKnobs,
+): string[] {
 	const args = [...profileArgs];
 	// Prepend "acp" for normal agy CLI invocations (empty args or flag-only args),
 	// while preserving explicit "acp" or script-path args used by test harnesses.
@@ -170,7 +223,74 @@ function buildSpawnArgs(profileArgs: readonly string[], enableProcessPerSession:
 	if (enableProcessPerSession && !args.includes("--process-per-session")) {
 		args.push("--process-per-session");
 	}
+	if (knobs?.sandbox && !args.includes("--sandbox")) {
+		args.push("--sandbox");
+	}
+	if (knobs?.disableTelemetry && !args.includes("--disable-telemetry")) {
+		args.push("--disable-telemetry");
+	}
 	return args;
+}
+
+function buildSpawnEnv(
+	profileEnv: Record<string, string | undefined>,
+	knobs?: AgyProcessKnobs,
+): Record<string, string | undefined> {
+	if (!knobs) return profileEnv;
+	const env: Record<string, string | undefined> = { ...profileEnv };
+	if (knobs.autoCompactOverride !== undefined && env.AGY_CLI_AUTO_COMPACT_OVERRIDE === undefined) {
+		const trimmed = knobs.autoCompactOverride.trim();
+		if (trimmed) {
+			env.AGY_CLI_AUTO_COMPACT_OVERRIDE = trimmed;
+		}
+	}
+	if (knobs.disableEmbeddedRipgrep && env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP === undefined) {
+		env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = "true";
+	}
+	if (knobs.hideAccountInfo && env.AGY_CLI_HIDE_ACCOUNT_INFO === undefined) {
+		env.AGY_CLI_HIDE_ACCOUNT_INFO = "true";
+	}
+	return env;
+}
+
+function modeMatchCandidates(desiredMode: string): {
+	canonical: AgyCanonicalSessionMode | undefined;
+	primary: string[];
+	fallback: string[];
+} {
+	const canonical = normalizeAgyModeId(desiredMode);
+	switch (canonical) {
+		case "default":
+			return { canonical, primary: ["default"], fallback: [] };
+		case "accept-edits":
+			return { canonical, primary: ["accept-edits", "auto_edit", "auto-edit"], fallback: [] };
+		case "auto":
+			return {
+				canonical,
+				primary: ["auto", "yolo"],
+				fallback: ["accept-edits", "auto_edit", "default"],
+			};
+		case "plan":
+			return { canonical, primary: ["plan"], fallback: [] };
+		default: {
+			const trimmed = desiredMode.trim();
+			return { canonical: undefined, primary: trimmed ? [trimmed] : [], fallback: [] };
+		}
+	}
+}
+
+function findAvailableMode(
+	availableModes: readonly { id: string; name?: string; description?: string }[],
+	candidates: readonly string[],
+): { id: string; name?: string; description?: string } | undefined {
+	for (const candidate of candidates) {
+		const exact = availableModes.find(m => m.id === candidate);
+		if (exact) return exact;
+		const lower = candidate.toLowerCase();
+		const ci = availableModes.find(m => m.id.toLowerCase() === lower);
+		if (ci) return ci;
+	}
+	return undefined;
 }
 
 function mergeHandlers(params: AcpHostAcquireParams): AcpSessionHandlers | undefined {
@@ -331,6 +451,7 @@ export class AcpHostPool {
 			if (params.ompSessionId) {
 				entry.ompToAgySession.set(params.ompSessionId, agySessionId);
 			}
+			this.#replayBufferedSessionMeta(entry, agySessionId, effective.onSessionUpdate);
 			return () => {
 				if (entry.sessionHandlers.get(agySessionId) === effective) {
 					entry.sessionHandlers.delete(agySessionId);
@@ -390,6 +511,7 @@ export class AcpHostPool {
 		if (ompSessionId) {
 			entry.ompToAgySession.set(ompSessionId, agySessionId);
 		}
+		this.#replayBufferedSessionMeta(entry, agySessionId, handlers.onSessionUpdate);
 		return () => {
 			if (entry.sessionHandlers.get(agySessionId) === handlers) {
 				entry.sessionHandlers.delete(agySessionId);
@@ -398,6 +520,67 @@ export class AcpHostPool {
 				entry.ompToAgySession.delete(ompSessionId);
 			}
 		};
+	}
+
+	/**
+	 * Return the latest buffered ACP `available_commands_update` list observed for
+	 * `agySessionId` (including frames emitted right after `session/new` before
+	 * `bindSession` attached).
+	 */
+	getAvailableCommands(agySessionId: string, profileId?: string): AcpAvailableCommand[] {
+		if (!agySessionId) return [];
+		if (profileId !== undefined) {
+			const cmds = this.#hosts.get(profileId)?.sessionMeta.get(agySessionId)?.commands;
+			return cmds ? cloneAvailableCommands(cmds) : [];
+		}
+		for (const entry of this.#hosts.values()) {
+			const cmds = entry.sessionMeta.get(agySessionId)?.commands;
+			if (cmds) {
+				return cloneAvailableCommands(cmds);
+			}
+		}
+		return [];
+	}
+
+	/**
+	 * Return the latest buffered ACP `session_info_update` metadata (`title`,
+	 * `updatedAt`) observed for `agySessionId`, if any.
+	 */
+	getSessionInfo(
+		agySessionId: string,
+		profileId?: string,
+	): { title?: string; updatedAt?: string } | undefined {
+		if (!agySessionId) return undefined;
+		const extract = (meta: BufferedSessionMeta | undefined): { title?: string; updatedAt?: string } | undefined => {
+			if (!meta || (meta.title === undefined && meta.updatedAt === undefined)) return undefined;
+			return {
+				...(meta.title !== undefined ? { title: meta.title } : {}),
+				...(meta.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
+			};
+		};
+		if (profileId !== undefined) {
+			return extract(this.#hosts.get(profileId)?.sessionMeta.get(agySessionId));
+		}
+		for (const entry of this.#hosts.values()) {
+			const found = extract(entry.sessionMeta.get(agySessionId));
+			if (found) return found;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Return the latest read-only `_meta.antigravity.tier` metadata observed for
+	 * `profileId` (from ACP `initialize` or `session/new|load|resume`).
+	 */
+	getTierInfo(profileId: string): AgyTierInfo | undefined {
+		const entry = this.#hosts.get(profileId);
+		if (!entry) return undefined;
+		const liveTier = entry.client?.tierInfo ?? entry.client?.initializeResult?.tier;
+		if (liveTier) {
+			entry.tierInfo = liveTier;
+			return liveTier;
+		}
+		return entry.tierInfo;
 	}
 
 	/**
@@ -491,51 +674,149 @@ export class AcpHostPool {
 			}
 		}
 
-		// 3. Session mode (`default` / `auto_edit` / `yolo` / `plan`).
+		// 3. Session mode (`default` / `accept-edits` / `auto` / `plan`, with legacy alias
+		// normalization and graceful fallback when `auto` is disabled on Enterprise).
 		if (desired.mode) {
+			const { canonical, primary, fallback } = modeMatchCandidates(desired.mode);
 			const availableModes = session.modes?.availableModes;
-			if (availableModes && availableModes.length > 0) {
-				const matched =
-					availableModes.find(m => m.id === desired.mode) ??
-					availableModes.find(m => m.id.toLowerCase() === desired.mode?.toLowerCase());
-				if (matched) {
-					const shouldApplyMode = alwaysReapply || session.modes?.currentModeId !== matched.id;
-					if (shouldApplyMode) {
-						await client.sessionSetMode({
-							sessionId: session.sessionId,
-							modeId: matched.id,
-						});
-						modeApplied = matched.id;
+
+			const applySetModeSafely = async (
+				modeId: string,
+				fallbackChain: readonly string[],
+			): Promise<string | undefined> => {
+				const shouldApply = alwaysReapply || session.modes?.currentModeId !== modeId;
+				if (!shouldApply) return undefined;
+				try {
+					await client.sessionSetMode({
+						sessionId: session.sessionId,
+						modeId,
+					});
+					return modeId;
+				} catch (err) {
+					if (!(err instanceof AcpRpcError)) {
+						throw err;
 					}
-				} else {
-					this.#logger?.debug("Requested ACP session mode is not in availableModes; skipping", {
+					this.#logger?.warn("ACP session/set_mode rejected requested mode", {
 						sessionId: session.sessionId,
 						requestedMode: desired.mode,
+						attemptedMode: modeId,
+						code: err.code,
+						error: redactSecrets(err.message),
 					});
+					for (const fb of fallbackChain) {
+						if (fb === modeId) continue;
+						try {
+							await client.sessionSetMode({
+								sessionId: session.sessionId,
+								modeId: fb,
+							});
+							this.#logger?.warn("Fell back to alternative ACP session mode", {
+								sessionId: session.sessionId,
+								requestedMode: desired.mode,
+								fallbackMode: fb,
+							});
+							return fb;
+						} catch (fbErr) {
+							if (!(fbErr instanceof AcpRpcError)) {
+								throw fbErr;
+							}
+							this.#logger?.warn("ACP fallback session/set_mode rejected", {
+								sessionId: session.sessionId,
+								fallbackMode: fb,
+								code: fbErr.code,
+								error: redactSecrets(fbErr.message),
+							});
+						}
+					}
+					return undefined;
+				}
+			};
+
+			if (availableModes && availableModes.length > 0) {
+				const matched = findAvailableMode(availableModes, primary);
+				if (matched) {
+					const availableFallbacks = fallback
+						.map(c => findAvailableMode(availableModes, [c])?.id)
+						.filter((id): id is string => id !== undefined && id !== matched.id);
+					modeApplied = await applySetModeSafely(matched.id, availableFallbacks);
+				} else {
+					const fallbackMatch = findAvailableMode(availableModes, fallback);
+					if (fallbackMatch) {
+						this.#logger?.warn("Requested ACP session mode is unavailable; falling back", {
+							sessionId: session.sessionId,
+							requestedMode: desired.mode,
+							normalizedMode: canonical,
+							fallbackMode: fallbackMatch.id,
+							availableModes: availableModes.map(m => m.id),
+						});
+						const remainingFallbacks = fallback
+							.map(c => findAvailableMode(availableModes, [c])?.id)
+							.filter((id): id is string => id !== undefined && id !== fallbackMatch.id);
+						modeApplied = await applySetModeSafely(fallbackMatch.id, remainingFallbacks);
+					} else {
+						this.#logger?.warn("Requested ACP session mode is not in availableModes; keeping current mode", {
+							sessionId: session.sessionId,
+							requestedMode: desired.mode,
+							normalizedMode: canonical,
+							currentModeId: session.modes?.currentModeId,
+							availableModes: availableModes.map(m => m.id),
+						});
+					}
 				}
 			} else {
 				const modeOpt = findConfigOption(currentConfigOptions, ["mode"], "mode");
 				if (modeOpt) {
-					const resolvedMode = resolveOptionValue(modeOpt, [desired.mode]) ?? desired.mode;
-					if (alwaysReapply || modeOpt.currentValue !== resolvedMode) {
-						const updated = await client.sessionSetConfigOption({
-							sessionId: session.sessionId,
-							configId: modeOpt.id,
-							value: resolvedMode,
-						});
-						if (updated.length > 0) {
-							currentConfigOptions = updated;
+					let resolvedMode = resolveOptionValue(modeOpt, primary);
+					if (!resolvedMode && fallback.length > 0) {
+						resolvedMode = resolveOptionValue(modeOpt, fallback);
+						if (resolvedMode) {
+							this.#logger?.warn("Requested ACP mode config option is unavailable; falling back", {
+								sessionId: session.sessionId,
+								requestedMode: desired.mode,
+								normalizedMode: canonical,
+								fallbackMode: resolvedMode,
+							});
 						}
-						modeApplied = resolvedMode;
+					}
+					if (!resolvedMode && (!modeOpt.options || modeOpt.options.length === 0)) {
+						resolvedMode = canonical ?? desired.mode;
+					}
+					if (resolvedMode) {
+						if (alwaysReapply || modeOpt.currentValue !== resolvedMode) {
+							try {
+								const updated = await client.sessionSetConfigOption({
+									sessionId: session.sessionId,
+									configId: modeOpt.id,
+									value: resolvedMode,
+								});
+								if (updated.length > 0) {
+									currentConfigOptions = updated;
+								}
+								modeApplied = resolvedMode;
+							} catch (err) {
+								if (!(err instanceof AcpRpcError)) {
+									throw err;
+								}
+								this.#logger?.warn("ACP mode config option rejected; keeping current mode", {
+									sessionId: session.sessionId,
+									requestedMode: desired.mode,
+									attemptedMode: resolvedMode,
+									code: err.code,
+									error: redactSecrets(err.message),
+								});
+							}
+						}
+					} else {
+						this.#logger?.warn("Requested ACP mode config option is unavailable; keeping current mode", {
+							sessionId: session.sessionId,
+							requestedMode: desired.mode,
+							normalizedMode: canonical,
+						});
 					}
 				} else {
-					const shouldApplyMode = alwaysReapply || session.modes?.currentModeId !== desired.mode;
-					if (shouldApplyMode) {
-						await client.sessionSetMode({
-							sessionId: session.sessionId,
-							modeId: desired.mode,
-						});
-						modeApplied = desired.mode;
+					const targetMode = canonical ?? desired.mode;
+					if (targetMode) {
+						modeApplied = await applySetModeSafely(targetMode, fallback);
 					}
 				}
 			}
@@ -666,7 +947,9 @@ export class AcpHostPool {
 			waiter.reject(new Error(waiterMessage));
 		}
 		entry.sessionHandlers.clear();
+		entry.sessionMeta.clear();
 		entry.ompToAgySession.clear();
+		entry.tierInfo = undefined;
 		entry.inFlight = 0;
 
 		const closeTasks: Promise<void>[] = [];
@@ -724,6 +1007,7 @@ export class AcpHostPool {
 				),
 				waitQueue: [],
 				sessionHandlers: new Map<string, AcpSessionHandlers>(),
+				sessionMeta: new Map<string, BufferedSessionMeta>(),
 				ompToAgySession: new Map<string, string>(),
 				evicted: false,
 				generation: 0,
@@ -875,40 +1159,49 @@ export class AcpHostPool {
 		entryGen: number,
 	): Promise<AcpClient> {
 		const built = this.#options.buildProfileEnv(profile);
-		const spawnArgs = buildSpawnArgs(built.args, needsProcessPerSession);
+		const knobs = mergeProcessKnobs(this.#options.processKnobs, profile.processKnobs);
+		const spawnArgs = buildSpawnArgs(built.args, needsProcessPerSession, knobs);
+		// Structural Google ToS §6 verification prior to spawning (blocks forbidden flags
+		// while permitting safe opt-in flags such as --sandbox and --disable-telemetry).
+		assertCompliantAgyArgs(spawnArgs);
+		const spawnEnv = buildSpawnEnv(built.env, knobs);
 		const spawnCwd = built.cwd ?? cwd;
 
 		const clientOptions: AcpClientOptions = {
 			binaryPath: this.#options.binaryPath,
 			args: spawnArgs,
 			cwd: spawnCwd,
-			env: built.env,
+			env: spawnEnv,
 			clientInfo: this.#options.clientInfo,
 			logger: this.#logger,
 			processRegistry: this.#processRegistry,
 			onSessionUpdate: update => {
 				const handlers = update.sessionId ? entry.sessionHandlers.get(update.sessionId) : undefined;
+				this.#recordSessionMeta(entry, update, Boolean(handlers?.onSessionUpdate));
 				handlers?.onSessionUpdate?.(update);
 			},
-			onPermissionRequest: async req => {
+			onPermissionRequest: async (req, options) => {
 				const handlers = req.sessionId ? entry.sessionHandlers.get(req.sessionId) : undefined;
 				if (handlers?.onPermissionRequest) {
-					return handlers.onPermissionRequest(req);
+					return handlers.onPermissionRequest(req, options);
 				}
 				return { outcome: { outcome: "cancelled" } };
 			},
-			onElicitationRequest: async req => {
+			onElicitationRequest: async (req, options) => {
 				let handlers = req.sessionId ? entry.sessionHandlers.get(req.sessionId) : undefined;
 				if (!req.sessionId && entry.sessionHandlers.size === 1) {
 					handlers = entry.sessionHandlers.values().next().value;
 				}
 				if (handlers?.onElicitationRequest) {
-					return handlers.onElicitationRequest(req);
+					return handlers.onElicitationRequest(req, options);
 				}
 				return { action: "decline" };
 			},
 			onExit: code => {
 				if (entry.client === client) {
+					if (client.tierInfo) {
+						entry.tierInfo = client.tierInfo;
+					}
 					entry.client = undefined;
 					this.#clearIdleTimer(entry);
 					this.#logger?.debug("Pooled ACP host exited", {
@@ -960,6 +1253,9 @@ export class AcpHostPool {
 
 			entry.pendingClient = undefined;
 			entry.client = client;
+			if (client.tierInfo) {
+				entry.tierInfo = client.tierInfo;
+			}
 			entry.processPerSession = needsProcessPerSession;
 			entry.startedAtMs = Date.now();
 			entry.lastUsedAtMs = entry.startedAtMs;
@@ -976,6 +1272,85 @@ export class AcpHostPool {
 			}
 			await client.close(1_000).catch(() => {});
 			throw err;
+		}
+	}
+
+	#recordSessionMeta(
+		entry: ProfileHostEntry,
+		update: AcpSessionUpdate,
+		deliveredToHandler: boolean,
+	): void {
+		if (!update.sessionId) return;
+		if (update.kind !== "available_commands_update" && update.kind !== "session_info_update") {
+			return;
+		}
+		let meta = entry.sessionMeta.get(update.sessionId);
+		if (meta) {
+			// Refresh LRU position.
+			entry.sessionMeta.delete(update.sessionId);
+		} else {
+			meta = {};
+		}
+		if (update.kind === "available_commands_update") {
+			const bounded =
+				update.commands.length > MAX_BUFFERED_COMMANDS
+					? update.commands.slice(0, MAX_BUFFERED_COMMANDS)
+					: update.commands;
+			meta.commands = cloneAvailableCommands(bounded);
+			meta.pendingCommandsReplay = !deliveredToHandler;
+		} else {
+			if (update.title !== undefined) meta.title = update.title;
+			if (update.updatedAt !== undefined) meta.updatedAt = update.updatedAt;
+			meta.pendingInfoReplay = !deliveredToHandler;
+		}
+		entry.sessionMeta.set(update.sessionId, meta);
+		while (entry.sessionMeta.size > MAX_CACHED_SESSION_META) {
+			const oldestKey = entry.sessionMeta.keys().next().value;
+			if (oldestKey === undefined) break;
+			entry.sessionMeta.delete(oldestKey);
+		}
+	}
+
+	#replayBufferedSessionMeta(
+		entry: ProfileHostEntry,
+		agySessionId: string,
+		onSessionUpdate?: (update: AcpSessionUpdate) => void,
+	): void {
+		if (!onSessionUpdate) return;
+		const meta = entry.sessionMeta.get(agySessionId);
+		if (!meta) return;
+
+		if (meta.pendingCommandsReplay && meta.commands) {
+			meta.pendingCommandsReplay = false;
+			try {
+				onSessionUpdate({
+					kind: "available_commands_update",
+					sessionId: agySessionId,
+					commands: cloneAvailableCommands(meta.commands),
+				});
+			} catch (err) {
+				this.#logger?.warn("Error replaying buffered available_commands_update", {
+					sessionId: agySessionId,
+					error: err instanceof Error ? redactSecrets(err.message) : String(err),
+				});
+			}
+		}
+
+		if (meta.pendingInfoReplay && (meta.title !== undefined || meta.updatedAt !== undefined)) {
+			meta.pendingInfoReplay = false;
+			try {
+				onSessionUpdate({
+					kind: "session_info_update",
+					sessionId: agySessionId,
+					...(meta.title !== undefined ? { title: meta.title } : {}),
+					...(meta.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
+				});
+			} catch (err) {
+				this.#logger?.warn("Error replaying buffered session_info_update", {
+					sessionId: agySessionId,
+					error: err instanceof Error ? redactSecrets(err.message) : String(err),
+				});
+			}
 		}
 	}
 

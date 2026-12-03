@@ -20,6 +20,7 @@ import type {
 	BillingClass,
 	ClassifiedError,
 	Clock,
+	ModelCostConfig,
 	NativeFileOperation,
 	OmpModel,
 	TextContent,
@@ -28,12 +29,15 @@ import type {
 } from "./types.ts";
 
 export type StepDisplayMode = "inline" | "cards" | "off";
+export type MeteredRateCard = ModelCostConfig;
 
 export interface StepWriterOptions {
 	stream: AssistantMessageEventStream;
 	model: OmpModel;
 	stepDisplay?: StepDisplayMode;
 	billingClass?: BillingClass;
+	/** Optional USD per-1M-token rate card applied when `billingClass === "metered"`. */
+	meteredRateCard?: MeteredRateCard;
 	clock?: Clock;
 }
 
@@ -124,6 +128,18 @@ function isInProgressStatus(status?: string): boolean {
 	);
 }
 
+function isCompletedStatus(status?: string): boolean {
+	if (!status) return false;
+	const normalized = status.trim().toLowerCase();
+	return (
+		normalized === "completed" ||
+		normalized === "done" ||
+		normalized === "succeeded" ||
+		normalized === "success" ||
+		normalized === "ok"
+	);
+}
+
 function mergeNativeFileOps(
 	existing: readonly NativeFileOperation[] | undefined,
 	tracked: readonly NativeFileOperation[],
@@ -152,22 +168,27 @@ export class StepWriter {
 	readonly #model: OmpModel;
 	readonly #stepDisplay: StepDisplayMode;
 	readonly #billingClass: BillingClass;
+	readonly #meteredRateCard?: MeteredRateCard;
 	readonly #sanitizer = new SystemMessageStreamSanitizer();
 	readonly #output: AssistantMessage;
 	readonly #nativeFileOps: NativeFileOperation[] = [];
 	readonly #nativeFileOpKeys = new Set<string>();
+	readonly #emittedInProgressToolIds = new Set<string>();
+	readonly #emittedTerminalToolIds = new Set<string>();
 
 	#started = false;
 	#finished = false;
 	#activeBlock: "thinking" | "text" | null = null;
 	#activeIndex = -1;
 	#streamedText = "";
+	#hasAuthoritativeTurnUsage = false;
 
 	constructor(options: StepWriterOptions) {
 		this.#stream = options.stream;
 		this.#model = options.model;
 		this.#stepDisplay = options.stepDisplay ?? "inline";
 		this.#billingClass = options.billingClass ?? "subscription";
+		this.#meteredRateCard = options.meteredRateCard;
 		const clock = options.clock ?? DEFAULT_CLOCK;
 
 		this.#output = {
@@ -263,6 +284,34 @@ export class StepWriter {
 		this.#emitSanitizedText(clean);
 	}
 
+	/**
+	 * Emit a single deduplicated `•` in-progress indicator for a native tool call
+	 * without suppressing or duplicating its final completed/failed card later.
+	 */
+	nativeToolProgress(step: NativeToolStepInput): void {
+		if (this.#finished) return;
+
+		this.#recordNativeFileOps(step);
+
+		if (this.#stepDisplay === "off") return;
+		if (step.isError === true || isErrorStatus(step.status) || isCompletedStatus(step.status)) {
+			return;
+		}
+
+		const id = step.toolCallId.trim();
+		if (id && (this.#emittedTerminalToolIds.has(id) || this.#emittedInProgressToolIds.has(id))) {
+			return;
+		}
+		if (id) {
+			this.#emittedInProgressToolIds.add(id);
+		}
+
+		const header = this.#formatNativeToolHeader(step, "•");
+		const clipped = clipDisplayCardText(header, MAX_DISPLAY_CARD_CHARS);
+		const needsLeadingNewline = this.#needsThinkingSeparator();
+		this.thinking(`${needsLeadingNewline ? "\n" : ""}${clipped}\n`);
+	}
+
 	nativeToolStep(step: NativeToolStepInput): void {
 		if (this.#finished) return;
 
@@ -272,36 +321,38 @@ export class StepWriter {
 
 		const isErr = step.isError === true || isErrorStatus(step.status);
 		const isInProgress = !isErr && isInProgressStatus(step.status);
-		const symbol = isErr ? "✗" : isInProgress ? "•" : "✓";
+		const id = step.toolCallId.trim();
 
-		const rawTitle = step.title.trim() || step.toolKind?.trim() || "tool";
-		const safeTitle = redactSecrets(rawTitle).replace(/[\r\n]+/g, " ").trim();
-
-		let locSuffix = "";
-		const firstLoc = step.locations?.[0];
-		if (firstLoc?.path) {
-			const safePath = redactSecrets(firstLoc.path.trim());
-			if (safePath && !safeTitle.includes(safePath)) {
-				locSuffix = firstLoc.line !== undefined ? ` (${safePath}:${firstLoc.line})` : ` (${safePath})`;
+		if (isInProgress) {
+			if (id && (this.#emittedTerminalToolIds.has(id) || this.#emittedInProgressToolIds.has(id))) {
+				return;
 			}
-		}
-
-		const parts: string[] = [];
-		if (this.#stepDisplay === "cards") {
-			parts.push(`[${symbol} ${safeTitle}${locSuffix}]`);
-			if (step.status && isErr) {
-				parts.push(`status: ${redactSecrets(step.status)}`);
+			if (id) {
+				this.#emittedInProgressToolIds.add(id);
 			}
 		} else {
-			parts.push(`${symbol} ${safeTitle}${locSuffix}`);
+			if (id && this.#emittedTerminalToolIds.has(id)) {
+				return;
+			}
+			if (id) {
+				this.#emittedTerminalToolIds.add(id);
+			}
 		}
 
-		if (step.diff && step.diff.trim().length > 0) {
-			const cleanDiff = redactSecrets(step.diff.trimEnd());
-			parts.push(`\`\`\`diff\n${cleanDiff}\n\`\`\``);
-		} else if (step.output && step.output.trim().length > 0) {
-			const cleanOutput = redactSecrets(step.output.trimEnd());
-			parts.push(cleanOutput);
+		const symbol = isErr ? "✗" : isInProgress ? "•" : "✓";
+		const parts: string[] = [this.#formatNativeToolHeader(step, symbol)];
+		if (this.#stepDisplay === "cards" && step.status && isErr) {
+			parts.push(`status: ${redactSecrets(step.status)}`);
+		}
+
+		if (!isInProgress) {
+			if (step.diff && step.diff.trim().length > 0) {
+				const cleanDiff = redactSecrets(step.diff.trimEnd());
+				parts.push(`\`\`\`diff\n${cleanDiff}\n\`\`\``);
+			} else if (step.output && step.output.trim().length > 0) {
+				const cleanOutput = redactSecrets(step.output.trimEnd());
+				parts.push(cleanOutput);
+			}
 		}
 
 		const clipped = clipDisplayCardText(parts.join("\n"), MAX_DISPLAY_CARD_CHARS);
@@ -371,15 +422,35 @@ export class StepWriter {
 			u.contextTokens = Math.round(contextTokens);
 		}
 
+		const resolvedContext = u.contextTokens;
+
 		if (turn) {
-			const input = Math.max(0, Math.round(turn.inputTokens || 0));
+			const rawInput = Math.max(0, Math.round(turn.inputTokens || 0));
 			const output = Math.max(0, Math.round(turn.outputTokens || 0));
 			const cacheRead = Math.max(0, Math.round(turn.cachedReadTokens ?? 0));
 			const cacheWrite = Math.max(0, Math.round(turn.cachedWriteTokens ?? 0));
-			const totalTokens =
+			const usedContextFallbackForInput =
+				rawInput === 0 &&
+				cacheRead === 0 &&
+				cacheWrite === 0 &&
+				resolvedContext !== undefined &&
+				resolvedContext > 0;
+			const input = usedContextFallbackForInput ? resolvedContext : rawInput;
+			const computedSum = input + output + cacheRead + cacheWrite;
+
+			const rawTotal =
 				turn.totalTokens !== undefined && Number.isFinite(turn.totalTokens) && turn.totalTokens >= 0
 					? Math.round(turn.totalTokens)
-					: input + output + cacheRead + cacheWrite;
+					: undefined;
+
+			let totalTokens: number;
+			if (rawTotal !== undefined && rawTotal > 0) {
+				totalTokens = usedContextFallbackForInput ? Math.max(rawTotal, computedSum) : rawTotal;
+			} else if (computedSum > 0) {
+				totalTokens = computedSum;
+			} else {
+				totalTokens = resolvedContext ?? 0;
+			}
 
 			u.input = input;
 			u.output = output;
@@ -390,16 +461,35 @@ export class StepWriter {
 			if (turn.thoughtTokens !== undefined && Number.isFinite(turn.thoughtTokens) && turn.thoughtTokens >= 0) {
 				u.reasoningTokens = Math.round(turn.thoughtTokens);
 			}
+			if (
+				rawInput > 0 ||
+				output > 0 ||
+				cacheRead > 0 ||
+				cacheWrite > 0 ||
+				(rawTotal !== undefined && rawTotal > 0)
+			) {
+				this.#hasAuthoritativeTurnUsage = true;
+			}
+		} else if (!this.#hasAuthoritativeTurnUsage && resolvedContext !== undefined) {
+			u.input = resolvedContext;
+			u.output = 0;
+			u.cacheRead = 0;
+			u.cacheWrite = 0;
+			u.totalTokens = resolvedContext;
 		}
 
 		if (this.#billingClass === "subscription") {
 			u.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 		} else {
-			const costCfg = this.#model.cost;
-			const inputCost = (u.input * costCfg.input) / 1_000_000;
-			const outputCost = (u.output * costCfg.output) / 1_000_000;
-			const cacheReadCost = (u.cacheRead * costCfg.cacheRead) / 1_000_000;
-			const cacheWriteCost = (u.cacheWrite * costCfg.cacheWrite) / 1_000_000;
+			const costCfg = this.#meteredRateCard ?? this.#model.cost;
+			const rateInput = Number.isFinite(costCfg.input) && costCfg.input > 0 ? costCfg.input : 0;
+			const rateOutput = Number.isFinite(costCfg.output) && costCfg.output > 0 ? costCfg.output : 0;
+			const rateCacheRead = Number.isFinite(costCfg.cacheRead) && costCfg.cacheRead > 0 ? costCfg.cacheRead : 0;
+			const rateCacheWrite = Number.isFinite(costCfg.cacheWrite) && costCfg.cacheWrite > 0 ? costCfg.cacheWrite : 0;
+			const inputCost = (u.input * rateInput) / 1_000_000;
+			const outputCost = (u.output * rateOutput) / 1_000_000;
+			const cacheReadCost = (u.cacheRead * rateCacheRead) / 1_000_000;
+			const cacheWriteCost = (u.cacheWrite * rateCacheWrite) / 1_000_000;
 			u.cost = {
 				input: inputCost,
 				output: outputCost,
@@ -531,6 +621,24 @@ export class StepWriter {
 				partial: this.#snapshot(),
 			});
 		}
+	}
+
+	#formatNativeToolHeader(step: NativeToolStepInput, symbol: "•" | "✓" | "✗"): string {
+		const rawTitle = step.title.trim() || step.toolKind?.trim() || "tool";
+		const safeTitle = redactSecrets(rawTitle).replace(/[\r\n]+/g, " ").trim();
+
+		let locSuffix = "";
+		const firstLoc = step.locations?.[0];
+		if (firstLoc?.path) {
+			const safePath = redactSecrets(firstLoc.path.trim());
+			if (safePath && !safeTitle.includes(safePath)) {
+				locSuffix = firstLoc.line !== undefined ? ` (${safePath}:${firstLoc.line})` : ` (${safePath})`;
+			}
+		}
+
+		return this.#stepDisplay === "cards"
+			? `[${symbol} ${safeTitle}${locSuffix}]`
+			: `${symbol} ${safeTitle}${locSuffix}`;
 	}
 
 	#needsThinkingSeparator(): boolean {

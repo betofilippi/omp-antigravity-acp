@@ -3,6 +3,7 @@
  */
 
 export * from "./types.ts";
+export type { AgyProcessKnobs } from "./types.ts";
 export * from "./compliance.ts";
 export * from "./process-cleanup.ts";
 export * from "./acp-client.ts";
@@ -17,3 +18,4 @@ export * from "./event-stream.ts";
 export * from "./step-writer.ts";
 export * from "./session-store.ts";
 export * from "./engine.ts";
+export * from "./capabilities.ts";

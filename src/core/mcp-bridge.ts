@@ -40,9 +40,10 @@ const LOWER_NATIVE_CORE_TOOLS: ReadonlySet<string> = new Set(
 	Array.from(NATIVE_AGY_CORE_TOOLS, name => name.toLowerCase()),
 );
 
-const LOWER_BRIDGE_DELEGATION_TOOLS: ReadonlySet<string> = new Set(
-	Array.from(BRIDGE_DELEGATION_TOOLS, name => name.toLowerCase()),
-);
+const LOWER_BRIDGE_DELEGATION_TOOLS: ReadonlySet<string> = new Set([
+	...Array.from(BRIDGE_DELEGATION_TOOLS, name => name.toLowerCase()),
+	"antigravity_browser",
+]);
 
 /**
  * Secondary harness-workflow tools that overlap `agy`'s native plan/todo flows
@@ -58,9 +59,16 @@ const DELEGATION_TOOL_RE = /^(?:task|subagent|delegate|swarm|run_workflow|invoke
 
 const COMPLETED_POLL_TTL_MS = 10 * 60_000;
 const DEFAULT_CLOCK: Clock = { now: () => Date.now() };
+const DEFAULT_CANCELLED_REASON = "MCP tool call cancelled by client.";
+
+export interface McpToolImage {
+	data: string;
+	mimeType: string;
+}
 
 export interface McpToolResult {
 	text: string;
+	images?: McpToolImage[];
 	isError?: boolean;
 }
 
@@ -88,6 +96,7 @@ export interface McpBridgeOptions {
 	completedPollTtlMs?: number;
 	clock?: Clock;
 	onToolCall: (call: ParkedToolCall) => void;
+	onToolCallCancelled?: (callId: string, reason?: string) => void;
 	logger?: BridgeLogger;
 }
 
@@ -105,8 +114,13 @@ interface PendingCallRecord {
 	pollCount: number;
 	handedOffToPoll: boolean;
 	completedAtMs?: number;
+	requestKeys: Set<string>;
 	deferred: PromiseWithResolvers<McpToolResult>;
 }
+
+type McpContentBlock =
+	| { type: "text"; text: string }
+	| { type: "image"; data: string; mimeType: string };
 
 interface JsonRpcRequest {
 	jsonrpc?: unknown;
@@ -119,11 +133,56 @@ function isCoreNativeTool(name: string): boolean {
 	return NATIVE_AGY_CORE_TOOLS.has(name) || LOWER_NATIVE_CORE_TOOLS.has(name.toLowerCase());
 }
 
+function isBridgeDelegationTool(name: string): boolean {
+	return BRIDGE_DELEGATION_TOOLS.has(name) || LOWER_BRIDGE_DELEGATION_TOOLS.has(name.toLowerCase());
+}
+
+function normalizeResultImages(images?: readonly McpToolImage[]): McpToolImage[] | undefined {
+	if (!images || images.length === 0) return undefined;
+	const out: McpToolImage[] = [];
+	for (const img of images) {
+		if (!img || typeof img.data !== "string" || img.data.length === 0) continue;
+		const mimeType = typeof img.mimeType === "string" ? img.mimeType.trim() : "";
+		if (!mimeType) continue;
+		out.push({ data: img.data, mimeType });
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function formatMcpToolResultContent(result: McpToolResult): McpContentBlock[] {
+	const content: McpContentBlock[] = [];
+	const images = normalizeResultImages(result.images);
+	if (result.text.length > 0 || !images) {
+		content.push({ type: "text", text: result.text });
+	}
+	if (images) {
+		for (const img of images) {
+			content.push({
+				type: "image",
+				data: img.data,
+				mimeType: img.mimeType,
+			});
+		}
+	}
+	return content;
+}
+
+function toRequestIdKey(requestId: unknown): string | undefined {
+	if (typeof requestId === "number" && Number.isFinite(requestId)) {
+		return `n:${requestId}`;
+	}
+	if (typeof requestId === "string" && requestId.length > 0) {
+		return `s:${requestId}`;
+	}
+	return undefined;
+}
+
 /**
  * Filter an OMP tool list down to compliant additive tools only.
  *
- * `NATIVE_AGY_CORE_TOOLS` and `POLL_TOOL_NAME` are unconditionally excluded so
- * `agy`'s native coding tools remain primary regardless of `allowExtraNames`.
+ * `NATIVE_AGY_CORE_TOOLS`, `BRIDGE_DELEGATION_TOOLS` (including `antigravity_browser`),
+ * and `POLL_TOOL_NAME` are unconditionally excluded so `agy`'s native coding tools
+ * remain primary and never recurse regardless of `allowExtraNames`.
  */
 export function filterAdditiveOmpTools(
 	tools: readonly OmpToolSchema[],
@@ -146,7 +205,7 @@ export function filterAdditiveOmpTools(
 
 		if (trimmed === POLL_TOOL_NAME || lower === POLL_TOOL_NAME) continue;
 		if (isCoreNativeTool(trimmed)) continue;
-		if (BRIDGE_DELEGATION_TOOLS.has(trimmed) || LOWER_BRIDGE_DELEGATION_TOOLS.has(lower)) continue;
+		if (isBridgeDelegationTool(trimmed)) continue;
 		if (OPT_IN_HARNESS_TOOLS.has(lower) && !allowExtraLower.has(lower)) continue;
 		if (seen.has(trimmed)) continue;
 
@@ -217,6 +276,7 @@ export class McpBridgeServer {
 	readonly #completedPollTtlMs: number;
 	readonly #clock: Clock;
 	readonly #onToolCall: (call: ParkedToolCall) => void;
+	readonly #onToolCallCancelled?: (callId: string, reason?: string) => void;
 	readonly #logger?: BridgeLogger;
 	readonly #token: string;
 	readonly #sessionId: string;
@@ -226,6 +286,7 @@ export class McpBridgeServer {
 	#negotiatedProtocolVersion: string = DEFAULT_MCP_PROTOCOL_VERSION;
 	#tools = new Map<string, SanitizedMcpTool>();
 	#calls = new Map<string, PendingCallRecord>();
+	#requestIdToCallId = new Map<string, string>();
 
 	constructor(options: McpBridgeOptions) {
 		this.#serverName = options.serverName ?? "omp-additive-tools";
@@ -237,6 +298,7 @@ export class McpBridgeServer {
 		this.#completedPollTtlMs = Math.max(1, options.completedPollTtlMs ?? COMPLETED_POLL_TTL_MS);
 		this.#clock = options.clock ?? DEFAULT_CLOCK;
 		this.#onToolCall = options.onToolCall;
+		this.#onToolCallCancelled = options.onToolCallCancelled;
 		this.#logger = options.logger;
 		this.#token = generateBearerToken();
 		this.#sessionId = crypto.randomUUID();
@@ -281,6 +343,7 @@ export class McpBridgeServer {
 	async stop(): Promise<void> {
 		this.cancelAllPending("MCP bridge server stopped.");
 		this.#calls.clear();
+		this.#requestIdToCallId.clear();
 
 		const server = this.#server;
 		this.#server = null;
@@ -297,8 +360,10 @@ export class McpBridgeServer {
 			const trimmed = tool.name.trim();
 			if (!trimmed) continue;
 			if (trimmed === POLL_TOOL_NAME || trimmed.toLowerCase() === POLL_TOOL_NAME) continue;
-			// Structural ToS §6(b) barrier: never expose native agy coding builtins.
+			// Structural ToS §6(b) & anti-recursion barrier: never expose native agy coding builtins
+			// or bridge delegation tools (`antigravity_browser`, `antigravity_inspect_media`, etc.).
 			if (isCoreNativeTool(trimmed)) continue;
+			if (isBridgeDelegationTool(trimmed)) continue;
 			if (next.has(trimmed)) continue;
 
 			next.set(trimmed, {
@@ -326,18 +391,45 @@ export class McpBridgeServer {
 		const record = this.#calls.get(callId);
 		if (!record || record.settled) return false;
 
+		const images = normalizeResultImages(result.images);
 		record.settled = true;
 		record.result = {
 			text: result.text,
+			...(images ? { images } : {}),
 			isError: Boolean(result.isError),
 		};
 		record.completedAtMs = this.#clock.now();
 		record.deferred.resolve(record.result);
 
 		if (!record.handedOffToPoll) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 		}
 		this.#pruneStaleCompletedCalls();
+		return true;
+	}
+
+	cancelToolCall(callId: string, reason = DEFAULT_CANCELLED_REASON): boolean {
+		const record = this.#calls.get(callId);
+		if (!record || record.settled) return false;
+
+		const safeReason = redactSecrets(reason.trim() || DEFAULT_CANCELLED_REASON);
+		record.settled = true;
+		record.result = { text: safeReason, isError: true };
+		record.completedAtMs = this.#clock.now();
+		this.#deleteCallRecord(callId);
+		record.deferred.resolve(record.result);
+
+		if (this.#onToolCallCancelled) {
+			try {
+				this.#onToolCallCancelled(callId, safeReason);
+			} catch (error) {
+				this.#logger?.warn("onToolCallCancelled callback threw", {
+					callId,
+					error: error instanceof Error ? redactSecrets(error.message) : String(error),
+				});
+			}
+		}
+
 		return true;
 	}
 
@@ -350,8 +442,67 @@ export class McpBridgeServer {
 				record.completedAtMs = this.#clock.now();
 				record.deferred.resolve(record.result);
 			}
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 		}
+		this.#requestIdToCallId.clear();
+	}
+
+	#bindRequestToCall(requestId: string | number | null | undefined, record: PendingCallRecord): void {
+		const key = toRequestIdKey(requestId);
+		if (!key) return;
+		this.#requestIdToCallId.set(key, record.callId);
+		record.requestKeys.add(key);
+	}
+
+	#deleteCallRecord(callId: string): void {
+		const record = this.#calls.get(callId);
+		if (!record) return;
+		for (const key of record.requestKeys) {
+			if (this.#requestIdToCallId.get(key) === callId) {
+				this.#requestIdToCallId.delete(key);
+			}
+		}
+		record.requestKeys.clear();
+		this.#calls.delete(callId);
+	}
+
+	#resolveCancelledCallId(params: Record<string, unknown>): string | undefined {
+		const rawRequestId = params.requestId ?? params.request_id;
+		const exactKey = toRequestIdKey(rawRequestId);
+		if (exactKey) {
+			const matched = this.#requestIdToCallId.get(exactKey);
+			if (matched) return matched;
+		}
+		if (typeof rawRequestId === "string" && /^-?\d+$/.test(rawRequestId)) {
+			const numericMatch = this.#requestIdToCallId.get(`n:${Number(rawRequestId)}`);
+			if (numericMatch) return numericMatch;
+		} else if (typeof rawRequestId === "number" && Number.isFinite(rawRequestId)) {
+			const stringMatch = this.#requestIdToCallId.get(`s:${String(rawRequestId)}`);
+			if (stringMatch) return stringMatch;
+		}
+		if (typeof rawRequestId === "string" && this.#calls.has(rawRequestId)) {
+			return rawRequestId;
+		}
+		const explicitCallId =
+			typeof params.callId === "string"
+				? params.callId.trim()
+				: typeof params.call_id === "string"
+					? params.call_id.trim()
+					: "";
+		if (explicitCallId && this.#calls.has(explicitCallId)) {
+			return explicitCallId;
+		}
+		return undefined;
+	}
+
+	#handleCancelledNotification(params: Record<string, unknown>): void {
+		const callId = this.#resolveCancelledCallId(params);
+		if (!callId) return;
+		const rawReason =
+			typeof params.reason === "string" && params.reason.trim().length > 0
+				? params.reason.trim()
+				: DEFAULT_CANCELLED_REASON;
+		this.cancelToolCall(callId, rawReason);
 	}
 
 	#pruneStaleCompletedCalls(): void {
@@ -362,7 +513,7 @@ export class McpBridgeServer {
 				record.completedAtMs !== undefined &&
 				now - record.completedAtMs > this.#completedPollTtlMs
 			) {
-				this.#calls.delete(callId);
+				this.#deleteCallRecord(callId);
 			}
 		}
 	}
@@ -597,8 +748,21 @@ export class McpBridgeServer {
 				);
 			}
 
-			case "notifications/initialized":
+			case "notifications/initialized": {
+				if (id === undefined) {
+					return new Response(null, {
+						status: 202,
+						headers: {
+							"MCP-Protocol-Version": headerVersion,
+							"Mcp-Session-Id": this.#sessionId,
+						},
+					});
+				}
+				return this.#jsonResponse({ jsonrpc: "2.0", id, result: {} }, 200, headerVersion);
+			}
+
 			case "notifications/cancelled": {
+				this.#handleCancelledNotification(params);
 				if (id === undefined) {
 					return new Response(null, {
 						status: 202,
@@ -648,15 +812,15 @@ export class McpBridgeServer {
 
 				const result =
 					toolName === POLL_TOOL_NAME
-						? await this.#handlePollCall(rawArgs)
-						: await this.#handleAdditiveToolCall(toolName, rawArgs);
+						? await this.#handlePollCall(rawArgs, id)
+						: await this.#handleAdditiveToolCall(toolName, rawArgs, id);
 
 				return this.#jsonResponse(
 					{
 						jsonrpc: "2.0",
 						id: id ?? null,
 						result: {
-							content: [{ type: "text", text: result.text }],
+							content: formatMcpToolResultContent(result),
 							isError: Boolean(result.isError),
 						},
 					},
@@ -688,7 +852,11 @@ export class McpBridgeServer {
 		}
 	}
 
-	async #handleAdditiveToolCall(toolName: string, args: Record<string, unknown>): Promise<McpToolResult> {
+	async #handleAdditiveToolCall(
+		toolName: string,
+		args: Record<string, unknown>,
+		requestId?: string | number | null,
+	): Promise<McpToolResult> {
 		this.#pruneStaleCompletedCalls();
 
 		if (!this.#tools.has(toolName)) {
@@ -705,9 +873,11 @@ export class McpBridgeServer {
 			settled: false,
 			pollCount: 0,
 			handedOffToPoll: false,
+			requestKeys: new Set<string>(),
 			deferred: Promise.withResolvers<McpToolResult>(),
 		};
 		this.#calls.set(callId, record);
+		this.#bindRequestToCall(requestId, record);
 
 		let earlyAckDeferred = false;
 		let earlyAckStarted = false;
@@ -744,7 +914,7 @@ export class McpBridgeServer {
 		}
 
 		if (record.settled && record.result) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return record.result;
 		}
 
@@ -768,19 +938,19 @@ export class McpBridgeServer {
 			if (queueOutcome.timedOut) {
 				record.handedOffToPoll = true;
 				if (record.settled && record.result) {
-					this.#calls.delete(callId);
+					this.#deleteCallRecord(callId);
 					return record.result;
 				}
 				return this.#buildEarlyAckResponse(callId, toolName);
 			}
 
 			if (queueOutcome.value.kind === "resolved") {
-				this.#calls.delete(callId);
+				this.#deleteCallRecord(callId);
 				return queueOutcome.value.value;
 			}
 
 			if (record.settled && record.result) {
-				this.#calls.delete(callId);
+				this.#deleteCallRecord(callId);
 				return record.result;
 			}
 
@@ -791,7 +961,7 @@ export class McpBridgeServer {
 		const outcome = await waitWithTimeout(record.deferred.promise, waitMs);
 
 		if (!outcome.timedOut) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return outcome.value;
 		}
 
@@ -799,7 +969,7 @@ export class McpBridgeServer {
 		record.handedOffToPoll = true;
 		if (record.settled && record.result) {
 			// Completed right at the timer boundary; return immediately.
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return record.result;
 		}
 
@@ -819,7 +989,10 @@ export class McpBridgeServer {
 		};
 	}
 
-	async #handlePollCall(args: Record<string, unknown>): Promise<McpToolResult> {
+	async #handlePollCall(
+		args: Record<string, unknown>,
+		requestId?: string | number | null,
+	): Promise<McpToolResult> {
 		this.#pruneStaleCompletedCalls();
 
 		const rawId = typeof args.call_id === "string" ? args.call_id : typeof args.callId === "string" ? args.callId : "";
@@ -840,19 +1013,20 @@ export class McpBridgeServer {
 		}
 
 		if (record.settled && record.result) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return record.result;
 		}
 
+		this.#bindRequestToCall(requestId, record);
 		record.pollCount += 1;
 		const outcome = await waitWithTimeout(record.deferred.promise, this.#pollLongWaitMs);
 		if (!outcome.timedOut) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return outcome.value;
 		}
 
 		if (record.settled && record.result) {
-			this.#calls.delete(callId);
+			this.#deleteCallRecord(callId);
 			return record.result;
 		}
 

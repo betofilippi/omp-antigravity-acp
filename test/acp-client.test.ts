@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AcpClient, AcpRpcError } from "../src/core/acp-client.ts";
+import { AcpClient, AcpRpcError, parseAcpSessionUpdate } from "../src/core/acp-client.ts";
 import {
 	AGY_DISABLE_AUTO_UPDATE_ENV_KEY,
 	BRIDGE_CLIENT_INFO,
@@ -67,24 +67,45 @@ async function handleRequest(msg) {
 		if (process.argv.includes("--emit-noise-on-boot")) {
 			writeRaw("INFO: Chromium noise right before initialize result\\n");
 		}
+		const initResult = {
+			protocolVersion: 1,
+			agentInfo: { name: "fake-agy", version: "1.5.22-test" },
+			agentCapabilities: {
+				loadSession: true,
+				resumeSession: true,
+				echoedClientInfo: lastInitClientInfo,
+				disableAutoUpdateEnv: process.env.${AGY_DISABLE_AUTO_UPDATE_ENV_KEY} ?? null,
+				argv: process.argv.slice(2),
+				...(process.argv.includes("--tier-on-session")
+					? { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } }
+					: {}),
+			},
+			authMethods: [
+				{ id: "oauth-personal", name: "Personal OAuth" },
+				{ id: "gemini-api-key", name: "Gemini API Key" },
+			],
+		};
+		if (process.argv.includes("--tier-object")) {
+			initResult._meta = {
+				antigravity: {
+					tier: {
+						id: "g1-ultra-tier",
+						name: "Google AI Ultra",
+						upgradeUri: "https://one.google.com/ai",
+					},
+				},
+			};
+		} else if (process.argv.includes("--tier-string")) {
+			initResult._meta = {
+				antigravity: {
+					tier: "google-ai-pro",
+				},
+			};
+		}
 		sendJson({
 			jsonrpc: "2.0",
 			id,
-			result: {
-				protocolVersion: 1,
-				agentInfo: { name: "fake-agy", version: "1.5.22-test" },
-				agentCapabilities: {
-					loadSession: true,
-					resumeSession: true,
-					echoedClientInfo: lastInitClientInfo,
-					disableAutoUpdateEnv: process.env.${AGY_DISABLE_AUTO_UPDATE_ENV_KEY} ?? null,
-					argv: process.argv.slice(2),
-				},
-				authMethods: [
-					{ id: "oauth-personal", name: "Personal OAuth" },
-					{ id: "gemini-api-key", name: "Gemini API Key" },
-				],
-			},
+			result: initResult,
 		});
 		return;
 	}
@@ -137,6 +158,15 @@ async function handleRequest(msg) {
 						{ id: "yolo", name: "YOLO" },
 					],
 				},
+				...(process.argv.includes("--tier-on-session")
+					? {
+							_meta: {
+								antigravity: {
+									tier: { id: "g1-ultra-tier", name: "Google AI Ultra", upgradeUri: "" },
+								},
+							},
+						}
+					: {}),
 			},
 		});
 		return;
@@ -265,7 +295,7 @@ async function handleRequest(msg) {
 					},
 				},
 			});
-			// 4. tool_call_update with both content text and diff
+			// 4. tool_call_update with content text, multi-hunk diff, and rawOutput
 			sendJson({
 				jsonrpc: "2.0",
 				method: "session/update",
@@ -275,9 +305,11 @@ async function handleRequest(msg) {
 						sessionUpdate: "tool_call_update",
 						toolCallId: "tc-1",
 						status: "completed",
+						rawOutput: { exitCode: 0, hunksApplied: 2 },
 						content: [
-							{ type: "content", content: { type: "text", text: "Applied 1 hunk" } },
+							{ type: "content", content: { type: "text", text: "Applied 2 hunks" } },
 							{ type: "diff", path: "src/other.ts", oldText: "const a = 1;", newText: "const a = 2;" },
+							{ type: "diff", path: "src/second.ts", oldText: "const b = 3;", newText: "const b = 4;" },
 						],
 					},
 				},
@@ -315,7 +347,35 @@ async function handleRequest(msg) {
 					},
 				},
 			});
-			// 8. plan
+			// 8. session_info_update
+			sendJson({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "session_info_update",
+						title: "Audit ACP wire protocol",
+						updatedAt: "2026-12-03T01:00:00Z",
+					},
+				},
+			});
+			// 9. available_commands_update
+			sendJson({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "available_commands_update",
+						availableCommands: [
+							{ name: "compact", description: "Compact conversation", input: { hint: "focus topic" } },
+							{ name: "plan", description: "Switch to plan mode" },
+						],
+					},
+				},
+			});
+			// 10. plan
 			sendJson({
 				jsonrpc: "2.0",
 				method: "session/update",
@@ -327,7 +387,7 @@ async function handleRequest(msg) {
 					},
 				},
 			});
-			// 9. unknown future event
+			// 11. unknown future event
 			sendJson({
 				jsonrpc: "2.0",
 				method: "session/update",
@@ -431,6 +491,35 @@ async function handleRequest(msg) {
 					update: {
 						sessionUpdate: "agent_message_chunk",
 						content: { type: "text", text: JSON.stringify(permRes) },
+					},
+				},
+			});
+			sendJson({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			return;
+		}
+
+		if (firstText === "__CANCEL_INBOUND_ELICITATION__") {
+			const elic = sendServerRequest("elicitation/create", {
+				sessionId: sid,
+				message: "Slow interactive form",
+				mode: "form",
+			});
+			setTimeout(() => {
+				sendJson({
+					jsonrpc: "2.0",
+					method: "$/cancel_request",
+					params: { requestId: elic.id },
+				});
+			}, 30);
+			const elicRes = await elic.promise;
+			sendJson({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: JSON.stringify(elicRes) },
 					},
 				},
 			});
@@ -704,6 +793,8 @@ describe("AcpClient framing, noise resilience, and session updates", () => {
 				"usage_update",
 				"config_option_update",
 				"current_mode_update",
+				"session_info_update",
+				"available_commands_update",
 				"plan",
 				"unknown",
 			]);
@@ -719,14 +810,19 @@ describe("AcpClient framing, noise resilience, and session updates", () => {
 			const toolCall = updates[2];
 			expect(toolCall?.kind === "tool_call" && toolCall.toolCallId).toBe("tc-1");
 			expect(toolCall?.kind === "tool_call" && toolCall.toolKind).toBe("edit");
+			expect(toolCall?.kind === "tool_call" && toolCall.rawInput).toEqual({ path: "src/app.ts" });
 
 			const toolUpdate = updates[3];
 			if (toolUpdate?.kind === "tool_call_update") {
-				expect(toolUpdate.output).toBe("Applied 1 hunk");
+				expect(toolUpdate.output).toBe("Applied 2 hunks");
+				expect(toolUpdate.rawOutput).toEqual({ exitCode: 0, hunksApplied: 2 });
 				expect(toolUpdate.diff).toContain("--- a/src/other.ts");
 				expect(toolUpdate.diff).toContain("-const a = 1;");
 				expect(toolUpdate.diff).toContain("+const a = 2;");
+				expect(toolUpdate.diff).toContain("--- a/src/second.ts");
+				expect(toolUpdate.diff).toContain("+const b = 4;");
 				expect(toolUpdate.locations?.some(l => l.path === "src/other.ts")).toBe(true);
+				expect(toolUpdate.locations?.some(l => l.path === "src/second.ts")).toBe(true);
 			} else {
 				throw new Error("Expected tool_call_update");
 			}
@@ -743,10 +839,26 @@ describe("AcpClient framing, noise resilience, and session updates", () => {
 			const modeUpdate = updates[6];
 			expect(modeUpdate?.kind === "current_mode_update" && modeUpdate.currentModeId).toBe("auto_edit");
 
-			const planUpdate = updates[7];
+			const infoUpdate = updates[7];
+			expect(infoUpdate?.kind === "session_info_update" && infoUpdate.title).toBe("Audit ACP wire protocol");
+			expect(infoUpdate?.kind === "session_info_update" && infoUpdate.updatedAt).toBe(
+				"2026-12-03T01:00:00Z",
+			);
+
+			const cmdsUpdate = updates[8];
+			if (cmdsUpdate?.kind === "available_commands_update") {
+				expect(cmdsUpdate.commands).toEqual([
+					{ name: "compact", description: "Compact conversation", input: { hint: "focus topic" } },
+					{ name: "plan", description: "Switch to plan mode" },
+				]);
+			} else {
+				throw new Error("Expected available_commands_update");
+			}
+
+			const planUpdate = updates[9];
 			expect(planUpdate?.kind === "plan" && planUpdate.entries[0]?.content).toBe("Run tests");
 
-			const unknownUpdate = updates[8];
+			const unknownUpdate = updates[10];
 			expect(unknownUpdate?.kind === "unknown" && unknownUpdate.rawType).toBe("future_custom_event");
 
 			// Exercise remaining session RPCs + structured JSON-RPC error propagation.
@@ -838,6 +950,148 @@ describe("AcpClient framing, noise resilience, and session updates", () => {
 		} finally {
 			await client.close();
 			registry.uninstallHostSafeHandlers();
+		}
+	});
+	it("parses read-only _meta.antigravity.tier (object, string, session fallback) and blocks outbound systemPrompt.append", async () => {
+		// 1. Object _meta.antigravity.tier on initialize
+		const regObj = new ProcessRegistry();
+		const clientObj = new AcpClient({
+			binaryPath: process.execPath,
+			args: [fakeServerPath, "--tier-object", "--sandbox", "--disable-telemetry"],
+			cwd: tmpDir,
+			env: process.env,
+			processRegistry: regObj,
+		});
+		try {
+			const init = await clientObj.start();
+			expect(init.tier?.id).toBe("g1-ultra-tier");
+			expect(init.tier?.name).toBe("Google AI Ultra");
+			expect(init.tier?.upgradeUri).toBe("https://one.google.com/ai");
+			expect(init._meta?.antigravity?.tier?.id).toBe("g1-ultra-tier");
+			expect(clientObj.tierInfo?.id).toBe("g1-ultra-tier");
+			expect(init.agentCapabilities?.argv).toContain("--sandbox");
+			expect(init.agentCapabilities?.argv).toContain("--disable-telemetry");
+
+			// Structural ToS §6 guard: outbound _meta.antigravity.systemPrompt MUST be blocked!
+			await expect(
+				clientObj.sessionNew({
+					cwd: tmpDir,
+					_meta: { antigravity: { systemPrompt: { append: "injected" } } },
+				}),
+			).rejects.toThrow(/Compliance violation blocked/i);
+
+			const sess = await clientObj.sessionNew({ cwd: tmpDir });
+			await expect(
+				clientObj.sessionPrompt({
+					sessionId: sess.sessionId,
+					prompt: [{ type: "text", text: "hi" }],
+					_meta: { antigravity: { systemPrompt: { append: "injected" } } },
+				}),
+			).rejects.toThrow(/Compliance violation blocked/i);
+		} finally {
+			await clientObj.close();
+			regObj.uninstallHostSafeHandlers();
+		}
+
+		// 2. String _meta.antigravity.tier on initialize
+		const regStr = new ProcessRegistry();
+		const clientStr = new AcpClient({
+			binaryPath: process.execPath,
+			args: [fakeServerPath, "--tier-string"],
+			cwd: tmpDir,
+			env: process.env,
+			processRegistry: regStr,
+		});
+		try {
+			const init = await clientStr.start();
+			expect(init.tier).toEqual({
+				id: "google-ai-pro",
+				name: "google-ai-pro",
+				raw: "google-ai-pro",
+			});
+		} finally {
+			await clientStr.close();
+			regStr.uninstallHostSafeHandlers();
+		}
+
+		// 3. Boolean capability flag on initialize ignored; real tier parsed from session/new
+		const regSess = new ProcessRegistry();
+		const clientSess = new AcpClient({
+			binaryPath: process.execPath,
+			args: [fakeServerPath, "--tier-on-session"],
+			cwd: tmpDir,
+			env: process.env,
+			processRegistry: regSess,
+		});
+		try {
+			const init = await clientSess.start();
+			expect(init.tier).toBeUndefined();
+			const sess = await clientSess.sessionNew({ cwd: tmpDir });
+			expect(sess.tier?.id).toBe("g1-ultra-tier");
+			expect(sess.tier?.name).toBe("Google AI Ultra");
+			expect(clientSess.tierInfo?.id).toBe("g1-ultra-tier");
+		} finally {
+			await clientSess.close();
+			regSess.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("parses snake_case available_commands_update, session_info_update, and multi-hunk diff payloads", () => {
+		const cmdUpdate = parseAcpSessionUpdate({
+			session_id: "s-1",
+			update: {
+				session_update: "available_commands_update",
+				available_commands: [
+					{ name: "grill-me", description: "Interactive alignment", input: { hint: "topic" } },
+					{ name: "   " },
+				],
+			},
+		});
+		expect(cmdUpdate).toEqual({
+			kind: "available_commands_update",
+			sessionId: "s-1",
+			commands: [{ name: "grill-me", description: "Interactive alignment", input: { hint: "topic" } }],
+		});
+
+		const infoUpdate = parseAcpSessionUpdate({
+			session_id: "s-1",
+			update: {
+				session_update: "session_info_update",
+				title: "Fix protocol parser",
+				updated_at: "2026-12-03T01:20:00Z",
+			},
+		});
+		expect(infoUpdate).toEqual({
+			kind: "session_info_update",
+			sessionId: "s-1",
+			title: "Fix protocol parser",
+			updatedAt: "2026-12-03T01:20:00Z",
+		});
+
+		const hunkUpdate = parseAcpSessionUpdate({
+			sessionId: "s-1",
+			update: {
+				sessionUpdate: "tool_call_update",
+				toolCallId: "tc-multi",
+				raw_output: { status: "ok" },
+				content: [
+					{
+						type: "diff",
+						path: "src/foo.ts",
+						hunks: [
+							{ oldText: "line1", newText: "line1b" },
+							{ oldText: "line9", newText: "line9b" },
+						],
+					},
+				],
+			},
+		});
+		expect(hunkUpdate?.kind).toBe("tool_call_update");
+		if (hunkUpdate?.kind === "tool_call_update") {
+			expect(hunkUpdate.rawOutput).toEqual({ status: "ok" });
+			expect(hunkUpdate.diff).toContain("-line1\n+line1b");
+			expect(hunkUpdate.diff).toContain("-line9\n+line9b");
+			expect(hunkUpdate.locations).toEqual([{ path: "src/foo.ts" }]);
 		}
 	});
 });
@@ -970,6 +1224,74 @@ describe("AcpClient server->client requests, cancellation, and kill fallback", (
 			expect(signalAborted).toBe(true);
 			const parsed = JSON.parse(texts.join("")) as { error?: { code: number } };
 			expect(parsed.error?.code).toBe(-32800);
+		} finally {
+			await client.close();
+			registry.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("propagates $/cancel_request AbortSignal to client-level onPermissionRequest and onElicitationRequest", async () => {
+		const registry = new ProcessRegistry();
+		const texts: string[] = [];
+		let permSignalAborted = false;
+		let elicSignalAborted = false;
+
+		const client = new AcpClient({
+			binaryPath: process.execPath,
+			args: [fakeServerPath],
+			cwd: tmpDir,
+			env: process.env,
+			processRegistry: registry,
+			onSessionUpdate: update => {
+				if (update.kind === "agent_message_chunk") texts.push(update.text);
+			},
+			onPermissionRequest: async (_req, opts) => {
+				const deferred = Promise.withResolvers<{ outcome: { outcome: "cancelled" } }>();
+				opts?.signal?.addEventListener(
+					"abort",
+					() => {
+						permSignalAborted = true;
+						deferred.resolve({ outcome: { outcome: "cancelled" } });
+					},
+					{ once: true },
+				);
+				return deferred.promise;
+			},
+			onElicitationRequest: async (_req, opts) => {
+				const deferred = Promise.withResolvers<{ action: "cancel" }>();
+				opts?.signal?.addEventListener(
+					"abort",
+					() => {
+						elicSignalAborted = true;
+						deferred.resolve({ action: "cancel" });
+					},
+					{ once: true },
+				);
+				return deferred.promise;
+			},
+		});
+
+		try {
+			await client.start();
+			const session = await client.sessionNew({ cwd: tmpDir });
+
+			const permTurn = await client.sessionPrompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "__CANCEL_INBOUND_PERMISSION__" }],
+			});
+			expect(permTurn.stopReason).toBe("end_turn");
+			expect(permSignalAborted).toBe(true);
+			const permParsed = JSON.parse(texts.splice(0).join("")) as { error?: { code: number } };
+			expect(permParsed.error?.code).toBe(-32800);
+
+			const elicTurn = await client.sessionPrompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "__CANCEL_INBOUND_ELICITATION__" }],
+			});
+			expect(elicTurn.stopReason).toBe("end_turn");
+			expect(elicSignalAborted).toBe(true);
+			const elicParsed = JSON.parse(texts.splice(0).join("")) as { error?: { code: number } };
+			expect(elicParsed.error?.code).toBe(-32800);
 		} finally {
 			await client.close();
 			registry.uninstallHostSafeHandlers();

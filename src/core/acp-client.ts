@@ -24,6 +24,7 @@ import { ProcessRegistry, defaultProcessRegistry } from "./process-cleanup.ts";
 import type {
 	AcpAuthMethod,
 	AcpAuthMethodId,
+	AcpAvailableCommand,
 	AcpClientInfo,
 	AcpConfigOption,
 	AcpConfigOptionValue,
@@ -39,6 +40,8 @@ import type {
 	AcpSessionInfo,
 	AcpSessionUpdate,
 	AcpTurnUsage,
+	AgyClientMeta,
+	AgyTierInfo,
 	BridgeLogger,
 } from "./types.ts";
 
@@ -70,8 +73,14 @@ export interface AcpClientOptions {
 	logger?: BridgeLogger;
 	processRegistry?: ProcessRegistry;
 	onSessionUpdate?: (update: AcpSessionUpdate) => void;
-	onPermissionRequest?: (req: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
-	onElicitationRequest?: (req: AcpElicitationRequest) => Promise<AcpElicitationResponse>;
+	onPermissionRequest?: (
+		req: AcpPermissionRequest,
+		options?: { signal?: AbortSignal },
+	) => Promise<AcpPermissionResponse>;
+	onElicitationRequest?: (
+		req: AcpElicitationRequest,
+		options?: { signal?: AbortSignal },
+	) => Promise<AcpElicitationResponse>;
 	onExit?: (code: number | null) => void;
 	requestTimeoutMs?: number;
 	/** Optional grace period after sending `session/cancel` before rejecting a hung prompt. */
@@ -278,16 +287,91 @@ function normalizeModes(raw: unknown): AcpSessionInfo["modes"] {
 	return { currentModeId, availableModes };
 }
 
+function parseAgyTierInfo(rawMeta: unknown): AgyTierInfo | undefined {
+	if (!isRecord(rawMeta)) return undefined;
+	const agy = isRecord(rawMeta.antigravity) ? rawMeta.antigravity : undefined;
+	const rawTier = agy?.tier ?? rawMeta.tier;
+	if (typeof rawTier === "string") {
+		const trimmed = rawTier.trim();
+		if (!trimmed) return undefined;
+		return { id: trimmed, name: trimmed, raw: trimmed };
+	}
+	if (isRecord(rawTier)) {
+		const id =
+			asString(rawTier.id) ??
+			asString(rawTier.tierId) ??
+			asString(rawTier.tier_id) ??
+			asString(rawTier.slug);
+		const name =
+			asString(rawTier.name) ??
+			asString(rawTier.label) ??
+			asString(rawTier.displayName) ??
+			asString(rawTier.display_name);
+		const upgradeUri = asString(rawTier.upgradeUri) ?? asString(rawTier.upgrade_uri);
+		if (id === undefined && name === undefined && upgradeUri === undefined && Object.keys(rawTier).length === 0) {
+			return undefined;
+		}
+		return {
+			...(id !== undefined ? { id } : {}),
+			...(name !== undefined ? { name } : {}),
+			...(upgradeUri !== undefined ? { upgradeUri } : {}),
+			raw: { ...rawTier },
+		};
+	}
+	return undefined;
+}
+
+function buildReadOnlyClientMeta(tier: AgyTierInfo | undefined): AgyClientMeta | undefined {
+	if (!tier) return undefined;
+	return { antigravity: { tier } };
+}
+
+function assertCompliantOutboundMeta(meta: Record<string, unknown> | undefined): void {
+	if (!meta) return;
+	const agy = meta.antigravity;
+	if (isRecord(agy) && (agy.systemPrompt !== undefined || agy.system_prompt !== undefined)) {
+		throw new Error(
+			'Compliance violation blocked: outbound "_meta.antigravity.systemPrompt" is disallowed under Google ToS §6 policy.',
+		);
+	}
+}
+
+function normalizeAvailableCommands(raw: unknown): AcpAvailableCommand[] {
+	if (!Array.isArray(raw)) return [];
+	const out: AcpAvailableCommand[] = [];
+	for (const item of raw) {
+		if (!isRecord(item)) continue;
+		const name = asString(item.name)?.trim();
+		if (!name) continue;
+		const description = asString(item.description);
+		let input: { hint?: string } | undefined;
+		if (isRecord(item.input)) {
+			const hint = asString(item.input.hint);
+			input = hint !== undefined ? { hint } : {};
+		}
+		out.push({
+			name,
+			...(description !== undefined ? { description } : {}),
+			...(input !== undefined ? { input } : {}),
+		});
+	}
+	return out;
+}
+
 function normalizeSessionInfo(raw: unknown, fallbackSessionId?: string): AcpSessionInfo {
 	const rec = isRecord(raw) ? raw : {};
 	const sessionId = asString(rec.sessionId) ?? asString(rec.session_id) ?? fallbackSessionId ?? "";
 	const rawConfig = rec.configOptions ?? rec.config_options;
 	const configOptions = rawConfig !== undefined ? normalizeConfigOptions(rawConfig) : undefined;
 	const modes = normalizeModes(rec.modes);
+	const tier = parseAgyTierInfo(rec._meta);
+	const meta = buildReadOnlyClientMeta(tier);
 	return {
 		sessionId,
 		...(configOptions !== undefined ? { configOptions } : {}),
 		...(modes !== undefined ? { modes } : {}),
+		...(tier !== undefined ? { tier } : {}),
+		...(meta !== undefined ? { _meta: meta } : {}),
 	};
 }
 
@@ -320,11 +404,15 @@ function normalizeInitializeResult(raw: unknown): AcpInitializeResult {
 		}
 		authMethods = parsed;
 	}
+	const tier = parseAgyTierInfo(rec._meta) ?? parseAgyTierInfo(agentCapabilities?._meta);
+	const meta = buildReadOnlyClientMeta(tier);
 	return {
 		protocolVersion,
 		...(agentInfo ? { agentInfo } : {}),
 		...(agentCapabilities ? { agentCapabilities } : {}),
 		...(authMethods ? { authMethods } : {}),
+		...(tier !== undefined ? { tier } : {}),
+		...(meta !== undefined ? { _meta: meta } : {}),
 	};
 }
 
@@ -332,9 +420,21 @@ function normalizeTurnUsage(raw: unknown): AcpTurnUsage | undefined {
 	if (!isRecord(raw)) return undefined;
 	const inputTokens = asFiniteNumber(raw.inputTokens) ?? asFiniteNumber(raw.input_tokens) ?? 0;
 	const outputTokens = asFiniteNumber(raw.outputTokens) ?? asFiniteNumber(raw.output_tokens) ?? 0;
-	const cachedReadTokens = asFiniteNumber(raw.cachedReadTokens) ?? asFiniteNumber(raw.cached_read_tokens);
-	const cachedWriteTokens = asFiniteNumber(raw.cachedWriteTokens) ?? asFiniteNumber(raw.cached_write_tokens);
-	const thoughtTokens = asFiniteNumber(raw.thoughtTokens) ?? asFiniteNumber(raw.thought_tokens);
+	const cachedReadTokens =
+		asFiniteNumber(raw.cachedReadTokens) ??
+		asFiniteNumber(raw.cached_read_tokens) ??
+		asFiniteNumber(raw.cacheReadTokens) ??
+		asFiniteNumber(raw.cache_read_tokens);
+	const cachedWriteTokens =
+		asFiniteNumber(raw.cachedWriteTokens) ??
+		asFiniteNumber(raw.cached_write_tokens) ??
+		asFiniteNumber(raw.cacheWriteTokens) ??
+		asFiniteNumber(raw.cache_write_tokens);
+	const thoughtTokens =
+		asFiniteNumber(raw.thoughtTokens) ??
+		asFiniteNumber(raw.thought_tokens) ??
+		asFiniteNumber(raw.thinkingTokens) ??
+		asFiniteNumber(raw.thinking_tokens);
 	const totalTokens = asFiniteNumber(raw.totalTokens) ?? asFiniteNumber(raw.total_tokens);
 	return {
 		inputTokens,
@@ -456,13 +556,26 @@ export function parseAcpSessionUpdate(params: unknown): AcpSessionUpdate | null 
 					if (!isRecord(item)) continue;
 					const itemType = asString(item.type);
 					if (itemType === "diff") {
-						const path = asString(item.path) ?? "file";
+						const rawPath = asString(item.path);
+						const diffPath = rawPath && rawPath.trim().length > 0 ? rawPath : "file";
 						const oldText = asString(item.oldText) ?? asString(item.old_text);
-						const newText = asString(item.newText) ?? asString(item.new_text) ?? "";
-						diffParts.push(formatDiffBlock(path, oldText, newText));
-						if (!seenPaths.has(path)) {
-							seenPaths.add(path);
-							locations.push({ path });
+						const newText = asString(item.newText) ?? asString(item.new_text);
+						const inlineDiff = asString(item.diff);
+						if (Array.isArray(item.hunks) && item.hunks.length > 0) {
+							for (const hunk of item.hunks) {
+								if (!isRecord(hunk)) continue;
+								const hunkOld = asString(hunk.oldText) ?? asString(hunk.old_text);
+								const hunkNew = asString(hunk.newText) ?? asString(hunk.new_text) ?? "";
+								diffParts.push(formatDiffBlock(diffPath, hunkOld, hunkNew));
+							}
+						} else if (inlineDiff !== undefined && oldText === undefined && newText === undefined) {
+							diffParts.push(inlineDiff);
+						} else {
+							diffParts.push(formatDiffBlock(diffPath, oldText, newText ?? ""));
+						}
+						if (rawPath && rawPath.trim().length > 0 && !seenPaths.has(rawPath)) {
+							seenPaths.add(rawPath);
+							locations.push({ path: rawPath });
 						}
 					} else if (itemType === "content") {
 						const text = extractTextFromContent(item.content);
@@ -472,11 +585,13 @@ export function parseAcpSessionUpdate(params: unknown): AcpSessionUpdate | null 
 						if (text) outputParts.push(text);
 					}
 				}
-				if (output === undefined && outputParts.length > 0) {
-					output = outputParts.join("\n");
+				if (outputParts.length > 0) {
+					const joinedOutput = outputParts.join("\n");
+					output = output === undefined ? joinedOutput : `${output}\n${joinedOutput}`;
 				}
-				if (diff === undefined && diffParts.length > 0) {
-					diff = diffParts.join("\n\n");
+				if (diffParts.length > 0) {
+					const joinedDiff = diffParts.join("\n\n");
+					diff = diff === undefined ? joinedDiff : `${diff}\n\n${joinedDiff}`;
 				}
 			}
 
@@ -527,6 +642,22 @@ export function parseAcpSessionUpdate(params: unknown): AcpSessionUpdate | null 
 				asString(updateObj.mode_id) ??
 				"";
 			return { kind: "current_mode_update", sessionId, currentModeId };
+		}
+		case "session_info_update": {
+			const title = asString(updateObj.title);
+			const updatedAt = asString(updateObj.updatedAt) ?? asString(updateObj.updated_at);
+			return {
+				kind: "session_info_update",
+				sessionId,
+				...(title !== undefined ? { title } : {}),
+				...(updatedAt !== undefined ? { updatedAt } : {}),
+			};
+		}
+		case "available_commands_update": {
+			const commands = normalizeAvailableCommands(
+				updateObj.availableCommands ?? updateObj.available_commands ?? updateObj.commands,
+			);
+			return { kind: "available_commands_update", sessionId, commands };
 		}
 		case "plan": {
 			const rawEntries = updateObj.entries;
@@ -626,6 +757,7 @@ export class AcpClient {
 	#stdoutReadPromise?: Promise<void>;
 	#exitNotified = false;
 	#initializeResult?: AcpInitializeResult;
+	#tierInfo?: AgyTierInfo;
 
 	#nextId = 1;
 	#pending = new Map<number, PendingRpc>();
@@ -651,6 +783,10 @@ export class AcpClient {
 
 	get initializeResult(): AcpInitializeResult | undefined {
 		return this.#initializeResult;
+	}
+
+	get tierInfo(): AgyTierInfo | undefined {
+		return this.#tierInfo;
 	}
 
 	/**
@@ -732,6 +868,9 @@ export class AcpClient {
 			);
 			const initResult = normalizeInitializeResult(rawInit);
 			this.#initializeResult = initResult;
+			if (initResult.tier) {
+				this.#tierInfo = initResult.tier;
+			}
 			return initResult;
 		} catch (err) {
 			await this.close(1_000);
@@ -748,6 +887,7 @@ export class AcpClient {
 	}
 
 	async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionInfo> {
+		assertCompliantOutboundMeta(params._meta);
 		const payload: Record<string, unknown> = {
 			cwd: params.cwd,
 			mcpServers: params.mcpServers ?? [],
@@ -759,10 +899,15 @@ export class AcpClient {
 			payload._meta = params._meta;
 		}
 		const res = await this.#sendRequest("session/new", payload, { timeoutMs: this.#requestTimeoutMs });
-		return normalizeSessionInfo(res);
+		const info = normalizeSessionInfo(res);
+		if (info.tier) {
+			this.#tierInfo = info.tier;
+		}
+		return info;
 	}
 
 	async sessionLoad(params: AcpSessionLoadParams): Promise<AcpSessionInfo> {
+		assertCompliantOutboundMeta(params._meta);
 		const payload: Record<string, unknown> = {
 			sessionId: params.sessionId,
 			cwd: params.cwd,
@@ -775,10 +920,15 @@ export class AcpClient {
 			payload._meta = params._meta;
 		}
 		const res = await this.#sendRequest("session/load", payload, { timeoutMs: this.#requestTimeoutMs });
-		return normalizeSessionInfo(res, params.sessionId);
+		const info = normalizeSessionInfo(res, params.sessionId);
+		if (info.tier) {
+			this.#tierInfo = info.tier;
+		}
+		return info;
 	}
 
 	async sessionResume(params: AcpSessionResumeParams): Promise<AcpSessionInfo> {
+		assertCompliantOutboundMeta(params._meta);
 		const payload: Record<string, unknown> = {
 			sessionId: params.sessionId,
 			cwd: params.cwd,
@@ -791,7 +941,11 @@ export class AcpClient {
 			payload._meta = params._meta;
 		}
 		const res = await this.#sendRequest("session/resume", payload, { timeoutMs: this.#requestTimeoutMs });
-		return normalizeSessionInfo(res, params.sessionId);
+		const info = normalizeSessionInfo(res, params.sessionId);
+		if (info.tier) {
+			this.#tierInfo = info.tier;
+		}
+		return info;
 	}
 
 	async sessionSetConfigOption(params: AcpSessionSetConfigOptionParams): Promise<AcpConfigOption[]> {
@@ -826,6 +980,7 @@ export class AcpClient {
 			throw createAbortError("ACP session/prompt aborted before dispatch.");
 		}
 
+		assertCompliantOutboundMeta(params._meta);
 		const payload: Record<string, unknown> = {
 			sessionId: params.sessionId,
 			prompt: params.prompt,
@@ -1289,7 +1444,7 @@ export class AcpClient {
 				if (sessionSub?.onPermissionRequest) {
 					response = await sessionSub.onPermissionRequest(req, { signal: controller.signal });
 				} else if (this.#options.onPermissionRequest) {
-					response = await this.#options.onPermissionRequest(req);
+					response = await this.#options.onPermissionRequest(req, { signal: controller.signal });
 				} else {
 					response = { outcome: { outcome: "cancelled" } };
 				}
@@ -1309,7 +1464,7 @@ export class AcpClient {
 				if (sessionSub?.onElicitationRequest) {
 					response = await sessionSub.onElicitationRequest(req, { signal: controller.signal });
 				} else if (this.#options.onElicitationRequest) {
-					response = await this.#options.onElicitationRequest(req);
+					response = await this.#options.onElicitationRequest(req, { signal: controller.signal });
 				} else {
 					response = { action: "decline" };
 				}

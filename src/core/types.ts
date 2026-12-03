@@ -168,6 +168,16 @@ export interface SimpleStreamOptions {
 	reasoning?: Effort;
 	disableReasoning?: boolean;
 	forceReasoningOff?: boolean;
+	/**
+	 * Hint from OMP (`agent-loop.ts`) to run at the model's lowest effort where
+	 * supported without forfeiting cached prefix (e.g. auxiliary/title turns).
+	 */
+	minimizeEffort?: boolean;
+	/**
+	 * Mid-turn user steering source supplied by OMP 19.4.1 `agent-loop.ts`
+	 * (`LiveSteeringChannel`).
+	 */
+	liveSteering?: OmpLiveSteering;
 	signal?: AbortSignal;
 	sessionId?: string;
 	cwd?: string;
@@ -186,6 +196,40 @@ export interface SimpleStreamOptions {
 	 * serialized across worker threads; never rely on it as sole state store).
 	 */
 	providerSessionState?: Map<string, unknown>;
+}
+
+/**
+ * Steering batch claimed from an OMP `LiveSteeringChannel`.
+ * The provider settles it at most once (`accept()` on handoff, `reject()` to defer).
+ */
+export interface OmpLiveSteeringClaim {
+	readonly messages: readonly UserMessage[];
+	/** The server owns the input: OMP records it right after the current response. */
+	accept(): void;
+	/** Not delivered: OMP sends the input at the next turn boundary. */
+	reject(): void;
+}
+
+/**
+ * Structural contract matching OMP 19.4.1 `LiveSteering` / `LiveSteeringChannel`
+ * (`packages/ai/src/types.ts` and `packages/agent/src/live-steering.ts`).
+ */
+export interface OmpLiveSteering {
+	/** Resolves once steering may be claimable, or when `signal` aborts. Never consumes input. */
+	wait(signal: AbortSignal): Promise<void>;
+	/** Takes the queued steering as provider messages; `undefined` when none is deliverable now. */
+	claim(signal: AbortSignal): Promise<OmpLiveSteeringClaim | undefined>;
+}
+
+/**
+ * Zero-dependency TUI row renderer structurally compatible with OMP 19.4.1
+ * `ExtensionRows` (`packages/coding-agent/src/extensibility/extensions/render-types.ts`).
+ */
+export interface OmpExtensionRows {
+	render(width: number): readonly string[];
+	isTranscriptBlockCompact?(): boolean;
+	handleInput?(data: string): void;
+	dispose?(): void;
 }
 
 export type AssistantMessageEvent =
@@ -222,8 +266,96 @@ export type AcpAuthMethodId =
 	| "agent-platform"
 	| "terminal-login";
 
-export type AgyApprovalMode = "default" | "auto_edit" | "yolo";
-export type AgySessionMode = "default" | "auto_edit" | "yolo" | "plan";
+/** Canonical ACP v1 session mode IDs exposed by `agy 1.5.22+`. */
+export type AgyCanonicalSessionMode = "default" | "accept-edits" | "auto" | "plan";
+
+/**
+ * Approval mode configuration. Includes canonical ACP v1 IDs (`accept-edits`, `auto`)
+ * plus legacy aliases (`auto_edit`, `yolo`) for backward compatibility.
+ */
+export type AgyApprovalMode = "default" | "accept-edits" | "auto" | "auto_edit" | "yolo";
+
+/**
+ * Session mode IDs accepted across bridge config, commands, and ACP requests.
+ * Legacy aliases (`auto_edit`, `yolo`) normalize via {@link normalizeAgyModeId}.
+ */
+export type AgySessionMode = "default" | "accept-edits" | "auto" | "plan" | "auto_edit" | "yolo";
+
+/**
+ * Normalize legacy or variant Antigravity mode IDs onto canonical ACP v1 mode
+ * IDs (`default` | `accept-edits` | `auto` | `plan`).
+ *
+ * - `auto_edit` / `auto-edit` / `accept_edits` -> `"accept-edits"`
+ * - `yolo` -> `"auto"`
+ * - `default` / `accept-edits` / `auto` / `plan` -> preserved
+ * - empty or unrecognized strings -> `undefined`
+ */
+export function normalizeAgyModeId(mode: string | undefined | null): AgyCanonicalSessionMode | undefined {
+	if (!mode) return undefined;
+	const normalized = mode.trim().toLowerCase().replaceAll("_", "-");
+	switch (normalized) {
+		case "default":
+			return "default";
+		case "accept-edits":
+		case "auto-edit":
+		case "autoedit":
+			return "accept-edits";
+		case "auto":
+		case "yolo":
+			return "auto";
+		case "plan":
+			return "plan";
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Opt-in, ToS-compliant `agy` CLI/environment knobs (`agy 1.5.5–1.5.22`).
+ * Strictly excludes forbidden flags (`--agent`, `--override_user_agent_name`, etc.).
+ */
+export interface AgyProcessKnobs {
+	/** Pass `--sandbox` to `agy acp` (blocks `~/.config` and `~/.git-credentials`). */
+	sandbox?: boolean;
+	/** Pass `--disable-telemetry` to `agy acp`. */
+	disableTelemetry?: boolean;
+	/** Sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. `"700000"`, `"800K"`, `"80%"`). */
+	autoCompactOverride?: string;
+	/** Sets `ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP=true`. */
+	disableEmbeddedRipgrep?: boolean;
+	/** Sets `AGY_CLI_HIDE_ACCOUNT_INFO=true`. */
+	hideAccountInfo?: boolean;
+}
+
+/**
+ * Read-only Antigravity subscription/plan tier metadata surfaced by `agy acp`
+ * under `_meta.antigravity.tier` (either a string label or structured object).
+ */
+export interface AgyTierInfo {
+	id?: string;
+	name?: string;
+	upgradeUri?: string;
+	raw?: string | Record<string, unknown>;
+}
+
+/**
+ * Read-only `_meta` envelope parsed from ACP `initialize` and `session/*`
+ * responses. `_meta.antigravity.systemPrompt.append` is intentionally never
+ * populated or sent (Google ToS §6 compliance).
+ */
+export interface AgyClientMeta {
+	antigravity?: {
+		tier?: AgyTierInfo;
+	};
+}
+
+export interface AcpAvailableCommand {
+	name: string;
+	description?: string;
+	input?: {
+		hint?: string;
+	};
+}
 
 export interface AcpClientInfo {
 	name: string;
@@ -241,6 +373,10 @@ export interface AcpInitializeResult {
 	agentInfo?: { name: string; version?: string };
 	agentCapabilities?: Record<string, unknown>;
 	authMethods?: AcpAuthMethod[];
+	/** Read-only Antigravity tier metadata parsed from `_meta.antigravity.tier` (if present). */
+	tier?: AgyTierInfo;
+	/** Read-only parsed `_meta` metadata (strictly read-only; never forwards systemPrompt.append). */
+	_meta?: AgyClientMeta;
 }
 
 export interface AcpConfigOptionValue {
@@ -282,6 +418,10 @@ export interface AcpSessionInfo {
 		currentModeId?: string;
 		availableModes?: Array<{ id: string; name?: string; description?: string }>;
 	};
+	/** Read-only Antigravity tier metadata parsed from `_meta.antigravity.tier` (if present). */
+	tier?: AgyTierInfo;
+	/** Read-only parsed `_meta` metadata. */
+	_meta?: AgyClientMeta;
 }
 
 export type AcpPromptContentBlock =
@@ -381,6 +521,8 @@ export type AcpSessionUpdate =
 	| { kind: "usage_update"; sessionId: string; used: number; size?: number }
 	| { kind: "config_option_update"; sessionId: string; configOptions: AcpConfigOption[] }
 	| { kind: "current_mode_update"; sessionId: string; currentModeId: string }
+	| { kind: "session_info_update"; sessionId: string; title?: string; updatedAt?: string }
+	| { kind: "available_commands_update"; sessionId: string; commands: AcpAvailableCommand[] }
 	| { kind: "plan"; sessionId: string; entries: Array<{ content: string; status?: string }> }
 	| { kind: "unknown"; sessionId: string; rawType: string };
 
@@ -414,6 +556,8 @@ export interface AccountProfile {
 	reclaimAbovePct?: number;
 	maxInFlight?: number;
 	monthlyBudgetUsd?: number;
+	/** Optional opt-in compliant CLI/env knobs for this profile's `agy acp` host. */
+	processKnobs?: AgyProcessKnobs;
 	enabled: boolean;
 	createdAt?: string;
 }
@@ -452,6 +596,8 @@ export interface ProfilesConfigFile {
 	inactivityTimeoutMin?: number;
 	/** Step display mode in OMP TUI: inline thinking traces or compact cards. */
 	stepDisplay?: "inline" | "cards" | "off";
+	/** Optional default opt-in compliant CLI/env knobs applied to spawned `agy acp` hosts. */
+	processKnobs?: AgyProcessKnobs;
 }
 
 export type CooldownScope = "counter:gemini" | "counter:3p" | `model:${string}` | "auth";
@@ -709,8 +855,25 @@ export interface OmpSearchResponse {
 	authMode?: string;
 }
 
+export interface OmpSearchParsedQuery {
+	raw?: string;
+	text?: string;
+	sites?: string[];
+	excludedSites?: string[];
+	inUrl?: string[];
+	excludedInUrl?: string[];
+	inTitle?: string[];
+	excludedInTitle?: string[];
+	filetypes?: string[];
+	excludedFiletypes?: string[];
+	after?: string;
+	before?: string;
+	language?: string;
+}
+
 export interface OmpSearchParams {
 	query: string;
+	parsedQuery?: OmpSearchParsedQuery;
 	limit?: number;
 	recency?: "day" | "week" | "month" | "year";
 	systemPrompt?: string;

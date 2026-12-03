@@ -4,7 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AcpHostPool } from "../src/core/acp-host-pool.ts";
 import { ProcessRegistry } from "../src/core/process-cleanup.ts";
-import type { AccountProfile, AcpSessionUpdate } from "../src/core/types.ts";
+import {
+	normalizeAgyModeId,
+	type AccountProfile,
+	type AcpSessionUpdate,
+	type BridgeLogger,
+} from "../src/core/types.ts";
 
 /**
  * Lightweight real Bun fake-ACP executable script (invoked via `#!/usr/bin/env bun`
@@ -37,7 +42,7 @@ function sendServerRequest(method, params) {
 	const deferred = Promise.withResolvers();
 	pendingServerReqs.set(id, deferred);
 	send({ jsonrpc: "2.0", id, method, params });
-	return deferred.promise;
+	return { id, promise: deferred.promise };
 }
 
 async function handleRequest(msg) {
@@ -48,18 +53,31 @@ async function handleRequest(msg) {
 		if (slowInitMs > 0) {
 			await Bun.sleep(slowInitMs);
 		}
+		const initResult = {
+			protocolVersion: 1,
+			agentInfo: { name: "fake-agy-pool", version: "1.5.22-pool" },
+			agentCapabilities: {
+				argv: process.argv.slice(2),
+				pid: process.pid,
+				profileMarker: process.env.TEST_PROFILE_MARKER ?? "",
+				envKnobs: {
+					autoCompact: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? null,
+					disableRipgrep: process.env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP ?? null,
+					hideAccount: process.env.AGY_CLI_HIDE_ACCOUNT_INFO ?? null,
+				},
+			},
+		};
+		if (process.argv.includes("--emit-tier")) {
+			initResult._meta = {
+				antigravity: {
+					tier: { id: "g1-ultra-tier", name: "Google AI Ultra", upgradeUri: "" },
+				},
+			};
+		}
 		send({
 			jsonrpc: "2.0",
 			id,
-			result: {
-				protocolVersion: 1,
-				agentInfo: { name: "fake-agy-pool", version: "1.5.22-pool" },
-				agentCapabilities: {
-					argv: process.argv.slice(2),
-					pid: process.pid,
-					profileMarker: process.env.TEST_PROFILE_MARKER ?? "",
-				},
-			},
+			result: initResult,
 		});
 		return;
 	}
@@ -73,6 +91,16 @@ async function handleRequest(msg) {
 	if (method === "session/new") {
 		const sessionId = "pool-sess-" + (++sessionSeq);
 		configHistory.set(sessionId, []);
+		const useCanonicalModes = process.argv.includes("--canonical-modes");
+		const useEnterpriseModes = process.argv.includes("--enterprise-modes");
+		const useStrictEnterpriseModes = process.argv.includes("--strict-enterprise-modes");
+		const availableModes = useStrictEnterpriseModes
+			? [{ id: "default" }, { id: "plan" }]
+			: useEnterpriseModes
+				? [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }]
+				: useCanonicalModes
+					? [{ id: "default" }, { id: "accept-edits" }, { id: "auto" }, { id: "plan" }]
+					: [{ id: "default" }, { id: "auto_edit" }, { id: "yolo" }];
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -103,14 +131,49 @@ async function handleRequest(msg) {
 				],
 				modes: {
 					currentModeId: "default",
-					availableModes: [
-						{ id: "default" },
-						{ id: "auto_edit" },
-						{ id: "yolo" },
-					],
+					availableModes,
 				},
+				...(process.argv.includes("--emit-session-tier")
+					? {
+							_meta: {
+								antigravity: {
+									tier: { id: "g1-pro-tier", name: "Google AI Pro", upgradeUri: "" },
+								},
+							},
+						}
+					: {}),
 			},
 		});
+		if (process.argv.includes("--emit-early-updates")) {
+			// Emit available_commands_update and session_info_update immediately after session/new
+			// (before caller's bindSession attaches).
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: {
+						sessionUpdate: "available_commands_update",
+						availableCommands: [
+							{ name: "compact", description: "Compact context", input: { hint: "optional focus" } },
+							{ name: "plan", description: "Enter plan mode" },
+							{ name: "grill-me", description: "Interactive alignment" },
+						],
+					},
+				},
+			});
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId,
+					update: {
+						sessionUpdate: "session_info_update",
+						title: "Initial ACP session title",
+					},
+				},
+			});
+		}
 		return;
 	}
 
@@ -228,6 +291,14 @@ async function handleRequest(msg) {
 
 	if (method === "session/set_mode") {
 		const sid = params?.sessionId;
+		if (process.argv.includes("--reject-auto-mode") && params?.modeId === "auto") {
+			send({
+				jsonrpc: "2.0",
+				id,
+				error: { code: -32000, message: "Mode auto is disabled by enterprise policy" },
+			});
+			return;
+		}
 		const log = configHistory.get(sid) ?? [];
 		log.push({ op: "mode", modeId: params?.modeId });
 		configHistory.set(sid, log);
@@ -280,13 +351,14 @@ async function handleRequest(msg) {
 				},
 			});
 			await Bun.sleep(25);
-			const permRes = await sendServerRequest("session/request_permission", {
+			const permReq = sendServerRequest("session/request_permission", {
 				sessionId: sid,
 				toolCall: { toolCallId: "tc-" + tag, title: "Tool for " + tag },
 				options: [
 					{ optionId: "allow-" + tag, name: "Allow", kind: "allow_once" },
 				],
 			});
+			const permRes = await permReq.promise;
 			await Bun.sleep(15);
 			send({
 				jsonrpc: "2.0",
@@ -307,10 +379,11 @@ async function handleRequest(msg) {
 		}
 
 		if (text === "__ELICIT_NO_SESSION__") {
-			const elicRes = await sendServerRequest("elicitation/create", {
+			const elicReq = sendServerRequest("elicitation/create", {
 				message: "Confirm deployment without sessionId",
 				mode: "form",
 			});
+			const elicRes = await elicReq.promise;
 			send({
 				jsonrpc: "2.0",
 				method: "session/update",
@@ -319,6 +392,50 @@ async function handleRequest(msg) {
 					update: {
 						sessionUpdate: "agent_message_chunk",
 						content: { type: "text", text: JSON.stringify(elicRes) },
+					},
+				},
+			});
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			return;
+		}
+
+		if (text === "__CANCEL_POOL_PERM_AND_ELICIT__") {
+			const permReq = sendServerRequest("session/request_permission", {
+				sessionId: sid,
+				toolCall: { toolCallId: "tc-pool-cancel", title: "Pool cancel permission" },
+				options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+			});
+			setTimeout(() => {
+				send({
+					jsonrpc: "2.0",
+					method: "$/cancel_request",
+					params: { requestId: permReq.id },
+				});
+			}, 30);
+			const permRes = await permReq.promise;
+
+			const elicReq = sendServerRequest("elicitation/create", {
+				sessionId: sid,
+				message: "Pool cancel elicitation",
+				mode: "form",
+			});
+			setTimeout(() => {
+				send({
+					jsonrpc: "2.0",
+					method: "$/cancel_request",
+					params: { requestId: elicReq.id },
+				});
+			}, 30);
+			const elicRes = await elicReq.promise;
+
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: sid,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: JSON.stringify({ permRes, elicRes }) },
 					},
 				},
 			});
@@ -355,7 +472,7 @@ process.stdin.on("data", chunk => {
 					const deferred = pendingServerReqs.get(String(msg.id));
 					if (deferred) {
 						pendingServerReqs.delete(String(msg.id));
-						deferred.resolve(msg.result);
+						deferred.resolve(msg.error ? { error: msg.error } : msg.result);
 					}
 				} else if (msg.method && msg.id !== undefined) {
 					void handleRequest(msg);
@@ -1004,5 +1121,312 @@ describe("AcpHostPool applySessionConfig, auth & lifecycle", () => {
 			await pool.shutdownAll();
 			registry.uninstallHostSafeHandlers();
 		}
+	});
+});
+
+describe("AcpHostPool P0/P1/P2 mode normalization, cancel signal, buffering & process knobs", () => {
+	it("normalizes legacy and canonical mode IDs cleanly via normalizeAgyModeId", () => {
+		expect(normalizeAgyModeId("default")).toBe("default");
+		expect(normalizeAgyModeId("accept-edits")).toBe("accept-edits");
+		expect(normalizeAgyModeId("auto_edit")).toBe("accept-edits");
+		expect(normalizeAgyModeId("auto-edit")).toBe("accept-edits");
+		expect(normalizeAgyModeId("AUTO_EDIT")).toBe("accept-edits");
+		expect(normalizeAgyModeId("auto")).toBe("auto");
+		expect(normalizeAgyModeId("yolo")).toBe("auto");
+		expect(normalizeAgyModeId("plan")).toBe("plan");
+		expect(normalizeAgyModeId("nonexistent")).toBeUndefined();
+		expect(normalizeAgyModeId("")).toBeUndefined();
+		expect(normalizeAgyModeId(undefined)).toBeUndefined();
+	});
+
+	it("maps auto_edit -> accept-edits, yolo -> auto, and falls back gracefully when Enterprise disables auto", async () => {
+		const registry = new ProcessRegistry();
+		const warnLogs: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+		const logger: BridgeLogger = {
+			debug: () => {},
+			info: () => {},
+			warn: (msg, data) => {
+				warnLogs.push({ msg, data });
+			},
+			error: () => {},
+		};
+
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			logger,
+			buildProfileEnv: profile => {
+				if (profile.id === "canonical") return { args: ["--canonical-modes"], env: process.env };
+				if (profile.id === "enterprise") return { args: ["--enterprise-modes"], env: process.env };
+				if (profile.id === "strict-enterprise") {
+					return { args: ["--strict-enterprise-modes"], env: process.env };
+				}
+				return { args: ["--canonical-modes", "--reject-auto-mode"], env: process.env };
+			},
+		});
+
+		try {
+			// 1. Real agy 1.5.22 canonical modes: auto_edit -> accept-edits, yolo -> auto, plan -> plan
+			const leaseCanon = await pool.acquire({ profile: makeProfile({ id: "canonical" }), cwd: tmpDir });
+			try {
+				const sess = await leaseCanon.client.sessionNew({ cwd: tmpDir });
+				const r1 = await pool.applySessionConfig(leaseCanon.client, sess, { mode: "auto_edit" });
+				expect(r1.modeApplied).toBe("accept-edits");
+				const r2 = await pool.applySessionConfig(leaseCanon.client, sess, { mode: "yolo" });
+				expect(r2.modeApplied).toBe("auto");
+				const r3 = await pool.applySessionConfig(leaseCanon.client, sess, { mode: "plan" });
+				expect(r3.modeApplied).toBe("plan");
+			} finally {
+				leaseCanon.release();
+			}
+
+			// 2. Enterprise missing "auto" -> falls back to "accept-edits" with warning, never throws
+			const leaseEnt = await pool.acquire({ profile: makeProfile({ id: "enterprise" }), cwd: tmpDir });
+			try {
+				const sess = await leaseEnt.client.sessionNew({ cwd: tmpDir });
+				const res = await pool.applySessionConfig(leaseEnt.client, sess, { mode: "auto" });
+				expect(res.modeApplied).toBe("accept-edits");
+				expect(warnLogs.some(w => w.data?.fallbackMode === "accept-edits")).toBe(true);
+			} finally {
+				leaseEnt.release();
+			}
+
+			// 3. Stricter Enterprise missing both "auto" and "accept-edits" -> falls back to "default"
+			const leaseStrict = await pool.acquire({
+				profile: makeProfile({ id: "strict-enterprise" }),
+				cwd: tmpDir,
+			});
+			try {
+				const sess = await leaseStrict.client.sessionNew({ cwd: tmpDir });
+				const res = await pool.applySessionConfig(leaseStrict.client, sess, { mode: "yolo" });
+				expect(res.modeApplied).toBe("default");
+				expect(warnLogs.some(w => w.data?.fallbackMode === "default")).toBe(true);
+			} finally {
+				leaseStrict.release();
+			}
+
+			// 4. Server advertises "auto" but rejects session/set_mode("auto") with RPC error -> falls back cleanly
+			const leaseReject = await pool.acquire({
+				profile: makeProfile({ id: "reject-auto" }),
+				cwd: tmpDir,
+			});
+			try {
+				const sess = await leaseReject.client.sessionNew({ cwd: tmpDir });
+				const res = await pool.applySessionConfig(leaseReject.client, sess, { mode: "auto" });
+				expect(res.modeApplied).toBe("accept-edits");
+			} finally {
+				leaseReject.release();
+			}
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("forwards $/cancel_request AbortSignal through AcpHostPool to permission and elicitation session handlers", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processPerSession: true,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: () => ({ args: [], env: process.env }),
+		});
+
+		const profile = makeProfile({ id: "cancel-signal-prof" });
+
+		try {
+			const chunks: string[] = [];
+			let permAborted = false;
+			let elicAborted = false;
+
+			const lease = await pool.acquire({
+				profile,
+				cwd: tmpDir,
+				onSessionUpdate: u => {
+					if (u.kind === "agent_message_chunk") chunks.push(u.text);
+				},
+				onPermissionRequest: async (_req, opts) => {
+					const deferred = Promise.withResolvers<{ outcome: { outcome: "cancelled" } }>();
+					opts?.signal?.addEventListener(
+						"abort",
+						() => {
+							permAborted = true;
+							deferred.resolve({ outcome: { outcome: "cancelled" } });
+						},
+						{ once: true },
+					);
+					return deferred.promise;
+				},
+				onElicitationRequest: async (_req, opts) => {
+					const deferred = Promise.withResolvers<{ action: "cancel" }>();
+					opts?.signal?.addEventListener(
+						"abort",
+						() => {
+							elicAborted = true;
+							deferred.resolve({ action: "cancel" });
+						},
+						{ once: true },
+					);
+					return deferred.promise;
+				},
+			});
+
+			try {
+				const sess = await lease.client.sessionNew({ cwd: tmpDir });
+				lease.bindSession(sess.sessionId);
+				const res = await lease.client.sessionPrompt({
+					sessionId: sess.sessionId,
+					prompt: [{ type: "text", text: "__CANCEL_POOL_PERM_AND_ELICIT__" }],
+				});
+				expect(res.stopReason).toBe("end_turn");
+				expect(permAborted).toBe(true);
+				expect(elicAborted).toBe(true);
+
+				const parsed = JSON.parse(chunks.join("")) as {
+					permRes: { error?: { code: number } };
+					elicRes: { error?: { code: number } };
+				};
+				expect(parsed.permRes.error?.code).toBe(-32800);
+				expect(parsed.elicRes.error?.code).toBe(-32800);
+			} finally {
+				lease.release();
+			}
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("buffers early available_commands_update and session_info_update before bindSession and exposes getAvailableCommands/getTierInfo", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			buildProfileEnv: profile => ({
+				args:
+					profile.id === "tier-init"
+						? ["--emit-early-updates", "--emit-tier"]
+						: ["--emit-early-updates", "--emit-session-tier"],
+				env: process.env,
+			}),
+		});
+
+		try {
+			const replayedUpdates: AcpSessionUpdate[] = [];
+			const lease = await pool.acquire({
+				profile: makeProfile({ id: "tier-init" }),
+				cwd: tmpDir,
+				onSessionUpdate: u => {
+					replayedUpdates.push(u);
+				},
+			});
+
+			try {
+				// Tier from initialize is immediately exposed via getTierInfo.
+				expect(pool.getTierInfo("tier-init")?.id).toBe("g1-ultra-tier");
+				expect(pool.getTierInfo("tier-init")?.name).toBe("Google AI Ultra");
+
+				const sess = await lease.client.sessionNew({ cwd: tmpDir });
+				// Give stdout reader a tick to receive the early frames BEFORE bindSession!
+				await Bun.sleep(40);
+
+				// Early frames are buffered even BEFORE bindSession attaches.
+				const cmdsBeforeBind = pool.getAvailableCommands(sess.sessionId);
+				expect(cmdsBeforeBind.map(c => c.name)).toEqual(["compact", "plan", "grill-me"]);
+				expect(cmdsBeforeBind[0]?.input?.hint).toBe("optional focus");
+				expect(pool.getSessionInfo(sess.sessionId)?.title).toBe("Initial ACP session title");
+				expect(replayedUpdates.length).toBe(0);
+
+				// Binding replays BOTH buffered updates once!
+				lease.bindSession(sess.sessionId);
+				expect(replayedUpdates.map(u => u.kind)).toEqual([
+					"available_commands_update",
+					"session_info_update",
+				]);
+
+				// Re-binding does NOT double-replay, while getAvailableCommands stays populated.
+				lease.bindSession(sess.sessionId);
+				expect(replayedUpdates.length).toBe(2);
+				expect(pool.getAvailableCommands(sess.sessionId, "tier-init").length).toBe(3);
+			} finally {
+				lease.release();
+			}
+
+			// Tier discovered only on session/new is also surfaced via getTierInfo(profileId).
+			const leaseSessTier = await pool.acquire({
+				profile: makeProfile({ id: "tier-session" }),
+				cwd: tmpDir,
+			});
+			try {
+				expect(pool.getTierInfo("tier-session")).toBeUndefined();
+				await leaseSessTier.client.sessionNew({ cwd: tmpDir });
+				expect(pool.getTierInfo("tier-session")?.id).toBe("g1-pro-tier");
+				expect(pool.getTierInfo("tier-session")?.name).toBe("Google AI Pro");
+			} finally {
+				leaseSessTier.release();
+			}
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+	});
+
+	it("supports compliant --sandbox and --disable-telemetry knobs while blocking forbidden ToS flags", async () => {
+		const registry = new ProcessRegistry();
+		const pool = new AcpHostPool({
+			binaryPath: fakeAgyBinPath,
+			processRegistry: registry,
+			idleEvictMs: 0,
+			processKnobs: {
+				disableTelemetry: true,
+				autoCompactOverride: "800K",
+				disableEmbeddedRipgrep: true,
+				hideAccountInfo: true,
+			},
+			buildProfileEnv: profile => {
+				if (profile.id === "forbidden") {
+					return { args: ["--agent", "spoofed"], env: process.env };
+				}
+				return {
+					args: ["--sandbox"],
+					env: process.env,
+				};
+			},
+		});
+
+		try {
+			// Compliant opt-in flags + env knobs pass cleanly without duplication.
+			const safeProfile = makeProfile({
+				id: "sandboxed",
+				processKnobs: { sandbox: true },
+			});
+			const lease = await pool.acquire({ profile: safeProfile, cwd: tmpDir });
+			try {
+				const argv = lease.client.initializeResult?.agentCapabilities?.argv as string[];
+				expect(argv).toContain("acp");
+				expect(argv.filter(a => a === "--sandbox").length).toBe(1);
+				expect(argv.filter(a => a === "--disable-telemetry").length).toBe(1);
+				expect(lease.client.initializeResult?.agentCapabilities?.envKnobs).toEqual({
+					autoCompact: "800K",
+					disableRipgrep: "true",
+					hideAccount: "true",
+				});
+			} finally {
+				lease.release();
+			}
+
+			// Forbidden flags from buildProfileEnv are blocked structurally before spawn!
+			await expect(
+				pool.acquire({ profile: makeProfile({ id: "forbidden" }), cwd: tmpDir }),
+			).rejects.toThrow(/Compliance violation blocked/i);
+			expect(pool.stats().aliveHosts).toBe(1);
+		} finally {
+			await pool.shutdownAll();
+			registry.uninstallHostSafeHandlers();
+		}
+		expect(registry.activeCount).toBe(0);
 	});
 });

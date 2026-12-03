@@ -27,9 +27,13 @@ import {
 } from "../src/omp-extension/nxt-policy-adapter.ts";
 import {
 	DEFAULT_API_ID,
+	DEFAULT_PANEL_SHORTCUT,
 	DEFAULT_PROVIDER_ID,
+	PLAN_WIDGET_KEY,
+	RingBufferLogger,
 	STATUS_BAR_KEY,
 	createAntigravityExtension,
+	formatLogEntryLine,
 	formatStatusBadge,
 	resolveElicitationWithUi,
 	resolvePermissionWithUi,
@@ -40,11 +44,15 @@ import {
 	type OmpAskDialogQuestion,
 	type OmpAskDialogResult,
 	type OmpCommandContext,
+	type OmpDialogOptions,
 	type OmpExtensionApi,
 	type OmpExtensionContext,
+	type OmpFormDialogResult,
+	type OmpFormDismissal,
 	type OmpProviderRegistrationConfig,
 	type OmpRegisteredCommandOptions,
 	type OmpUiContext,
+	type OmpWidgetContent,
 } from "../src/omp-extension/omp-antigravity-acp.ts";
 
 const tempDirs: string[] = [];
@@ -1622,6 +1630,761 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 		// Invalid value rejected cleanly
 		await cmd.handler("silence invalid", ui.ctx);
 		expect(ui.notifications.at(-1)?.type).toBe("error");
+		await instance.shutdown();
+	});
+});
+
+describe("Wave 2B: Ring-Buffer Telemetry, Rich UI Dialogs, Engine Callbacks, OMP Events, Flags & Shortcuts", () => {
+	test("RingBufferLogger bounds entries, redacts secrets & emails, performs zero disk writes, and formats lines", () => {
+		let now = 1_700_000_000_000;
+		const logger = new RingBufferLogger({ maxEntries: 3, clock: { now: () => (now += 1000) } });
+
+		logger.info("First log Bearer secret_token_1234567890", { user: "alice@example.com", key: "AIzaSySecret1234567890abcdefghijklmnopqr" });
+		logger.warn("Second log ya29.a0AfH6SMBxYz1234567890abcdefghijk");
+		logger.error("Third log");
+		logger.debug("Fourth log evicts first");
+
+		expect(logger.size).toBe(3);
+		const recent = logger.getRecentLogs(10);
+		expect(recent).toHaveLength(3);
+		expect(recent[0]?.message).toContain("<redacted-oauth-token>");
+		expect(recent[0]?.message).not.toContain("ya29.a0AfH6SM");
+		expect(recent[2]?.message).toBe("Fourth log evicts first");
+
+		const singleLogger = new RingBufferLogger({ maxEntries: 5, clock: { now: () => 1_700_000_000_000 } });
+		singleLogger.warn("Email bob@corp.test and Bearer secret_tok_9876543210", {
+			apiKey: "tok_hidden",
+			detail: "AIzaSySecretKey1234567890abcdefghijklmno",
+		});
+		const formatted = formatLogEntryLine(singleLogger.getRecentLogs(1)[0]!);
+		expect(formatted).toContain("<redacted-email>");
+		expect(formatted).toContain("Bearer <redacted>");
+		expect(formatted).toContain('"apiKey": "<redacted>"');
+		expect(formatted).toContain("<redacted-google-api-key>");
+		expect(formatted).not.toContain("bob@corp.test");
+		expect(formatted).not.toContain("secret_tok_9876543210");
+		expect(formatted).not.toContain("tok_hidden");
+		expect(formatted).not.toContain("AIzaSySecretKey");
+	});
+
+	test("resolvePermissionWithUi renders multi-hunk diff previews, populates target/folder grants, supports canonical modes, and forwards AbortSignal", async () => {
+		const seenDialogOpts: Array<OmpDialogOptions | undefined> = [];
+		const seenPrompts: OmpApprovalPrompt[] = [];
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			ui: {
+				async approve(prompt, dialogOptions) {
+					seenPrompts.push(prompt);
+					seenDialogOpts.push(dialogOptions);
+					return { grant: "target", always: true };
+				},
+				async select() {
+					return undefined;
+				},
+				async confirm() {
+					return false;
+				},
+				async input() {
+					return undefined;
+				},
+				notify() {},
+				setStatus() {},
+			},
+		};
+
+		const ac = new AbortController();
+		const diffReq = {
+			sessionId: "agy-diff-1",
+			toolCall: {
+				toolCallId: "tc-diff",
+				title: "Edit src/app/auth.ts",
+				kind: "edit",
+				locations: [{ path: "src/app/auth.ts", line: 12 }],
+				content: [
+					{
+						type: "diff",
+						path: "src/app/auth.ts",
+						hunks: [
+							{ oldText: "const a = 1;", newText: "const a = 2;" },
+							{ oldText: "const tok = 'Bearer secret1234567890abcdef';", newText: "const tok = env.TOKEN;" },
+						],
+					},
+				],
+				rawInput: { hugeRawField: "should_be_superseded_by_diff_preview" },
+			},
+			options: [
+				{ optionId: "once-1", name: "Allow once", kind: "allow_once" },
+				{ optionId: "always-1", name: "Allow always", kind: "allow_always" },
+				{ optionId: "deny-1", name: "Reject", kind: "reject_once" },
+			],
+		};
+
+		const res = await resolvePermissionWithUi(
+			diffReq,
+			{ profileId: "default", approvalMode: "default", ctx },
+			{ signal: ac.signal },
+		);
+		expect(res).toEqual({ outcome: { outcome: "selected", optionId: "always-1" } });
+		expect(seenDialogOpts[0]?.signal).toBe(ac.signal);
+		expect(seenPrompts[0]?.full).toContain("--- a/src/app/auth.ts");
+		expect(seenPrompts[0]?.full).toContain("-const a = 1;");
+		expect(seenPrompts[0]?.full).toContain("+const a = 2;");
+		expect(seenPrompts[0]?.full).not.toContain("secret1234567890abcdef");
+		expect(seenPrompts[0]?.grants).toEqual([
+			{
+				scope: "target",
+				label: "Approve File: src/app/auth.ts",
+				alwaysLabel: "Always Approve File: src/app/auth.ts",
+			},
+			{
+				scope: "folder",
+				label: "Approve Directory: src/app",
+				alwaysLabel: "Always Approve Directory: src/app",
+			},
+		]);
+
+		// Canonical modes: accept-edits auto-approves safe edit; auto auto-approves bash
+		const autoEditRes = await resolvePermissionWithUi(diffReq, {
+			profileId: "default",
+			approvalMode: "accept-edits",
+			ctx,
+		});
+		expect(autoEditRes).toEqual({ outcome: { outcome: "selected", optionId: "once-1" } });
+		expect(seenPrompts).toHaveLength(1);
+
+		// Pre-aborted signal fails closed immediately without prompting UI
+		const abortedController = new AbortController();
+		abortedController.abort();
+		const cancelled = await resolvePermissionWithUi(
+			diffReq,
+			{ profileId: "default", approvalMode: "default", ctx },
+			{ signal: abortedController.signal },
+		);
+		expect(cancelled).toEqual({ outcome: { outcome: "cancelled" } });
+		expect(seenPrompts).toHaveLength(1);
+	});
+
+	test("resolveElicitationWithUi supports declinableFormDialog (HTML escaping, accept/decline/cancel, secret, defaults, array checkboxes) and askDialog multi-select + signal", async () => {
+		const seenHtml: string[] = [];
+		const seenSignals: Array<AbortSignal | undefined> = [];
+		let formResponse: OmpFormDialogResult | OmpFormDismissal = {
+			data: {
+				secretToken: "s3cr3t",
+				tags: ["alpha", "gamma"],
+				retries: "3",
+				confirmDeploy: "true",
+			},
+		};
+
+		const formCtx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			ui: {
+				async select() {
+					return undefined;
+				},
+				async confirm() {
+					return false;
+				},
+				async input() {
+					return undefined;
+				},
+				async declinableFormDialog(html, dialogOptions) {
+					seenHtml.push(html);
+					seenSignals.push(dialogOptions?.signal);
+					return formResponse;
+				},
+				notify() {},
+				setStatus() {},
+			},
+		};
+
+		const ac = new AbortController();
+		const schemaReq = {
+			message: 'Configure <script>alert("xss")</script> deployment',
+			requestedSchema: {
+				type: "object",
+				required: ["secretToken", "tags"],
+				properties: {
+					secretToken: {
+						type: "string",
+						title: 'API <Token> "quoted"',
+						format: "password",
+						writeOnly: true,
+					},
+					tags: {
+						type: "array",
+						title: "Targets",
+						items: { type: "string", enum: ["alpha", "beta", "gamma"] },
+						default: ["alpha"],
+					},
+					retries: {
+						type: "integer",
+						default: 2,
+						minimum: 1,
+						maximum: 10,
+					},
+					confirmDeploy: {
+						type: "boolean",
+						default: false,
+					},
+				},
+			},
+		};
+
+		// 1. accept
+		const accepted = await resolveElicitationWithUi(schemaReq, formCtx, { signal: ac.signal });
+		expect(accepted).toEqual({
+			action: "accept",
+			content: {
+				secretToken: "s3cr3t",
+				tags: ["alpha", "gamma"],
+				retries: 3,
+				confirmDeploy: true,
+			},
+		});
+		expect(seenSignals[0]).toBe(ac.signal);
+		expect(seenHtml[0]).not.toContain("<script>");
+		expect(seenHtml[0]).toContain("&lt;script&gt;");
+		expect(seenHtml[0]).toContain('type="password"');
+		expect(seenHtml[0]).toContain('type="checkbox"');
+		expect(seenHtml[0]).toContain('value="alpha" checked');
+
+		// 2. decline
+		formResponse = "decline";
+		expect(await resolveElicitationWithUi(schemaReq, formCtx)).toEqual({ action: "decline" });
+
+		// 3. cancel
+		formResponse = "cancel";
+		expect(await resolveElicitationWithUi(schemaReq, formCtx)).toEqual({ action: "cancel" });
+
+		// 4. askDialog multi-select array enums + signal forwarding when declinableFormDialog is absent
+		const askQuestions: OmpAskDialogQuestion[][] = [];
+		const askSignals: Array<AbortSignal | undefined> = [];
+		const askCtx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			ui: {
+				async select() {
+					return undefined;
+				},
+				async confirm() {
+					return false;
+				},
+				async input() {
+					return undefined;
+				},
+				async askDialog(questions, dialogOptions) {
+					askQuestions.push(questions);
+					askSignals.push(dialogOptions?.signal);
+					return {
+						kind: "submit",
+						results: [
+							{
+								id: "features",
+								question: "Pick features",
+								options: ["lint", "test", "docs"],
+								multi: true,
+								selectedOptions: ["lint", "docs"],
+							},
+						],
+					};
+				},
+				notify() {},
+				setStatus() {},
+			},
+		};
+
+		const multiRes = await resolveElicitationWithUi(
+			{
+				message: "Select features",
+				requestedSchema: {
+					type: "object",
+					properties: {
+						features: {
+							type: "array",
+							description: "Pick features",
+							items: { type: "string", enum: ["lint", "test", "docs"] },
+						},
+					},
+				},
+			},
+			askCtx,
+			{ signal: ac.signal },
+		);
+		expect(askQuestions[0]?.[0]?.multi).toBe(true);
+		expect(askSignals[0]).toBe(ac.signal);
+		expect(multiRes).toEqual({ action: "accept", content: { features: ["lint", "docs"] } });
+
+		// 5. Field-by-field fallback honors secret: true and prop.default
+		const inputCalls: Array<{ placeholder?: string; opts?: OmpDialogOptions }> = [];
+		const fallbackCtx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			ui: {
+				async select() {
+					return undefined;
+				},
+				async confirm() {
+					return true;
+				},
+				async input(_title, placeholder, opts) {
+					inputCalls.push({ placeholder, opts });
+					return opts?.secret ? "masked-pw" : "";
+				},
+				notify() {},
+				setStatus() {},
+			},
+		};
+		const fbRes = await resolveElicitationWithUi(
+			{
+				message: "Credentials",
+				requestedSchema: {
+					type: "object",
+					properties: {
+						pass: { type: "string", writeOnly: true },
+						host: { type: "string", default: "localhost" },
+					},
+				},
+			},
+			fallbackCtx,
+			{ signal: ac.signal },
+		);
+		expect(inputCalls[0]?.opts?.secret).toBe(true);
+		expect(inputCalls[0]?.opts?.signal).toBe(ac.signal);
+		expect(inputCalls[1]?.placeholder).toBe("localhost");
+		expect(fbRes).toEqual({ action: "accept", content: { pass: "masked-pw", host: "localhost" } });
+	});
+
+	test("wires valid runtime rules (without KDL-only default-model), buildModelDiscoveryEnv for metered discovery, usage onSnapshot auto-heal, mode sync, flags, shortcuts, and OMP lifecycle events", async () => {
+		const rootDir = makeTempDir("omp-agy-w2b-events-");
+		const seenDiscoveryEnvs: Array<Record<string, string | undefined>> = [];
+		const runner: AgyCommandRunner = {
+			async exec(_bin, args, opts) {
+				if (args.includes("models")) {
+					seenDiscoveryEnvs.push({ ...opts.env });
+					return { exitCode: 0, stdout: SAMPLE_MODELS_TSV, stderr: "" };
+				}
+				if (args.includes("usage")) {
+					return { exitCode: 0, stdout: SAMPLE_USAGE_JSON, stderr: "" };
+				}
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+		};
+
+		const closedSessions: string[] = [];
+		const fakeEngine = createFakeEngine();
+		fakeEngine.engine.closeSession = async id => {
+			closedSessions.push(id);
+		};
+
+		const fixedClock: Clock = { now: () => Date.parse("2026-12-20T12:00:00Z") };
+		const nxtPolicy = new NxtPolicyAdapter({
+			providerId: DEFAULT_PROVIDER_ID,
+			billingPolicy: {
+				schema: "nxt.billing-policy.v1",
+				subscriptionProviders: [DEFAULT_PROVIDER_ID],
+				meteredProviders: ["google"],
+			},
+			subagentPolicy: {
+				schema: "nxt.subagent-model-policy.v1",
+				proibidos: [`${DEFAULT_PROVIDER_ID}/gemini-4-neon`],
+			},
+		});
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			clock: fixedClock,
+			engine: fakeEngine.engine,
+			disableAutoNxtPolicy: true,
+			policyAdapters: [nxtPolicy],
+			env: { HOME: rootDir, MY_DISCOVERY_KEY: "AIzaSyDiscoveryKey1234567890abcdefghijk" },
+		});
+
+		// Register flags, shortcuts, entries, session name capture
+		const registeredFlags = new Map<string, { type: string; default?: boolean | string }>();
+		const flagValues = new Map<string, boolean | string>([
+			["agy-mode", "accept-edits"],
+			["agy-sandbox", true],
+		]);
+		const registeredShortcuts = new Map<string, (ctx: OmpExtensionContext) => Promise<void> | void>();
+		const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+		const harness = createMockOmpApi();
+		const fullApi: OmpExtensionApi = {
+			...harness.api,
+			registerFlag(name, opts) {
+				registeredFlags.set(name, opts);
+			},
+			getFlag(name) {
+				return flagValues.get(name);
+			},
+			getShortcutConflict() {
+				return undefined;
+			},
+			registerShortcut(shortcut, opts) {
+				registeredShortcuts.set(shortcut, opts.handler);
+			},
+			appendEntry(customType, data) {
+				appendedEntries.push({ customType, data });
+			},
+		};
+
+		instance.register(fullApi);
+
+		// 1. Valid runtime rules (never KDL-only `default-model`) + CLI flags + Alt+G shortcut registered
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID)!;
+		expect("default-model" in (provider.rules ?? {})).toBe(false);
+		expect(provider.rules?.["pricing-status"]).toBe("included");
+		expect(provider.rules?.["requires-native-tools"]).toBe(true);
+		expect(registeredFlags.has("agy-profile")).toBe(true);
+		expect(registeredFlags.has("agy-mode")).toBe(true);
+		expect(registeredFlags.has("agy-sandbox")).toBe(true);
+		expect(registeredShortcuts.has(DEFAULT_PANEL_SHORTCUT)).toBe(true);
+		expect(harness.events.has("session_before_compact")).toBe(false);
+		expect(harness.events.has("session_compact")).toBe(true);
+
+		// 2. fetchDynamicModels uses buildModelDiscoveryEnv (preserving gemini-api-key env)
+		instance.profileStore.upsertProfile({
+			id: "api-default",
+			label: "API Key Profile",
+			kind: "gemini-api-key",
+			authMethod: "gemini-api-key",
+			billingClass: "metered",
+			storage: "isolated",
+			apiKeyEnvVar: "MY_DISCOVERY_KEY",
+			priority: 0,
+			enabled: true,
+		});
+		const cfg = instance.profileStore.load();
+		cfg.defaultProfileId = "api-default";
+		instance.profileStore.save(cfg);
+
+		await provider.fetchDynamicModels?.("agy-managed");
+		expect(seenDiscoveryEnvs.at(-1)?.GEMINI_API_KEY).toBe("AIzaSyDiscoveryKey1234567890abcdefghijk");
+
+		// Restore default subscription profile for status & usage tests
+		const cfg2 = instance.profileStore.load();
+		cfg2.defaultProfileId = "default";
+		instance.profileStore.save(cfg2);
+
+		// 3. Status bar shows mode from --agy-mode and hides when foreign provider active
+		const widgets: Array<{ key: string; content: OmpWidgetContent }> = [];
+		const workingMessages: Array<string | undefined> = [];
+		const uiMock = createMockUiContext({ sessionId: "sess-w2b" });
+		uiMock.ctx.ui.setWidget = (key, content) => {
+			widgets.push({ key, content });
+		};
+		uiMock.ctx.ui.setWorkingMessage = msg => {
+			workingMessages.push(msg);
+		};
+
+		await harness.events.get("session_start")?.[0]?.({}, uiMock.ctx);
+		expect(uiMock.statuses.at(-1)?.text).toBe("[default · accept-edits]");
+
+		// Mode sync via ctx.mode === "plan" overrides sessionMode to "plan"
+		uiMock.ctx.mode = "plan";
+		const streamPlan = provider.streamSimple(
+			{ ...provider.models[0]!, provider: DEFAULT_PROVIDER_ID, api: DEFAULT_API_ID },
+			{ messages: [{ role: "user", content: "plan this" }] },
+			{ sessionId: "sess-w2b" },
+		);
+		await streamPlan.result();
+		expect(fakeEngine.streamCalls.at(-1)?.options?.sessionMode).toBe("plan");
+		uiMock.ctx.mode = "tui";
+
+		// Usage onSnapshot heals cooldown & refreshes status bar automatically
+		instance.accountRouter.recordError(
+			"default",
+			{
+				kind: "quota_exhausted",
+				status: 429,
+				code: "RESOURCE_EXHAUSTED",
+				message: "Quota reached",
+				retryable: true,
+				rotatable: true,
+				resetsAtMs: fixedClock.now() + 3_600_000,
+			},
+			"gemini",
+		);
+		expect(instance.accountRouter.getCooldowns("default").some(c => c.state === "cooldown_timed")).toBe(true);
+		await provider.usage?.fetchUsage({ provider: DEFAULT_PROVIDER_ID });
+		expect(instance.accountRouter.getCooldowns("default").every(c => c.state === "healthy")).toBe(true);
+		expect(uiMock.statuses.at(-1)?.text).toContain("G:74%");
+
+		// Foreign provider on turn_start / retry_fallback_applied hides STATUS_BAR_KEY cleanly!
+		const foreignCtx: OmpExtensionContext = {
+			...uiMock.ctx,
+			model: { id: "claude-sonnet-4", provider: "anthropic" },
+		};
+		await harness.events.get("turn_start")?.[0]?.({ type: "turn_start" }, foreignCtx);
+		expect(uiMock.statuses.at(-1)).toEqual({ key: STATUS_BAR_KEY, text: undefined });
+
+		await harness.events.get("retry_fallback_applied")?.[0]?.(
+			{ type: "retry_fallback_applied", from: `${DEFAULT_PROVIDER_ID}/gemini-4-neon`, to: "openai/gpt-5", role: "default" },
+			uiMock.ctx,
+		);
+		expect(uiMock.statuses.at(-1)).toEqual({ key: STATUS_BAR_KEY, text: undefined });
+
+		// 4. session_clear / session_branch / session_tree close live session, clear UI, and appendEntry
+		await harness.events.get("session_branch")?.[0]?.({ reason: "fork" }, uiMock.ctx);
+		expect(closedSessions).toContain("sess-w2b");
+		expect(widgets.at(-1)).toEqual({ key: PLAN_WIDGET_KEY, content: undefined });
+		expect(workingMessages.at(-1)).toBeUndefined();
+		expect(appendedEntries.some(e => e.customType === "antigravity-acp-state")).toBe(true);
+
+		await harness.events.get("session_clear")?.[0]?.({}, uiMock.ctx);
+		expect(closedSessions.length).toBeGreaterThanOrEqual(2);
+
+		// 5. tool_result 0ms audio/video nudge on failed `read` AND real OMP 19.4.1 non-error binary notice (+ selectors)
+		const toolResultHandler = harness.events.get("tool_result")?.[0] as
+			| ((event: unknown, ctx: OmpExtensionContext) => unknown)
+			| undefined;
+		const expectedMediaNudge = {
+			additionalContext:
+				"Tip: Use the `antigravity_inspect_media` tool to inspect local audio/video files via Google Antigravity's multimodal reader.",
+		};
+		expect(
+			toolResultHandler?.(
+				{ type: "tool_result", toolName: "read", isError: true, input: { path: "/tmp/interview.mp3" } },
+				uiMock.ctx,
+			),
+		).toEqual(expectedMediaNudge);
+		expect(
+			toolResultHandler?.(
+				{
+					type: "tool_result",
+					toolName: "read",
+					isError: false,
+					input: { path: "/tmp/interview.mp3?q=transcribe" },
+					content: [
+						{
+							type: "text",
+							text: "[Cannot read binary file '/tmp/interview.mp3' (audio/mpeg); not valid UTF-8 text. Use ':raw' to read bytes verbatim.]",
+						},
+					],
+				},
+				uiMock.ctx,
+			),
+		).toEqual(expectedMediaNudge);
+		expect(
+			toolResultHandler?.(
+				{
+					type: "tool_result",
+					toolName: "read",
+					isError: false,
+					input: { path: "/tmp/demo.mp4:raw" },
+					content: [
+						{
+							type: "text",
+							text: "[Cannot read binary file '/tmp/demo.mp4' (video/mp4); not valid UTF-8 text. Use ':raw' to read bytes verbatim.]",
+						},
+					],
+				},
+				uiMock.ctx,
+			),
+		).toEqual(expectedMediaNudge);
+		expect(
+			toolResultHandler?.(
+				{
+					type: "tool_result",
+					toolName: "read",
+					isError: false,
+					input: { path: "/tmp/interview.mp3" },
+					content: [{ type: "text", text: "raw bytes or transcript text" }],
+				},
+				uiMock.ctx,
+			),
+		).toBeUndefined();
+		expect(
+			toolResultHandler?.(
+				{
+					type: "tool_result",
+					toolName: "read",
+					isError: false,
+					input: { path: "/tmp/main.ts:1-20" },
+					content: [{ type: "text", text: "[Cannot read binary file '/tmp/main.ts']" }],
+				},
+				uiMock.ctx,
+			),
+		).toBeUndefined();
+		expect(
+			toolResultHandler?.(
+				{ type: "tool_result", toolName: "read", isError: true, input: { path: "/tmp/main.ts" } },
+				uiMock.ctx,
+			),
+		).toBeUndefined();
+
+		// 6. before_subagent_spawn evaluates NxtPolicyAdapter cleanly
+		const spawnHandler = harness.events.get("before_subagent_spawn")?.[0] as
+			| ((event: unknown, ctx: OmpExtensionContext) => Promise<unknown>)
+			| undefined;
+		const blockedSpawn = await spawnHandler?.(
+			{
+				type: "before_subagent_spawn",
+				agent: "researcher",
+				invocationKind: "task",
+				patterns: [`${DEFAULT_PROVIDER_ID}/gemini-4-neon`],
+			},
+			uiMock.ctx,
+		);
+		expect(blockedSpawn).toMatchObject({ block: true });
+
+		const filteredSpawn = await spawnHandler?.(
+			{
+				type: "before_subagent_spawn",
+				agent: "researcher",
+				invocationKind: "task",
+				patterns: [`${DEFAULT_PROVIDER_ID}/gemini-4-neon`, `${DEFAULT_PROVIDER_ID}/gemini-4-carbon`],
+			},
+			uiMock.ctx,
+		);
+		expect(filteredSpawn).toMatchObject({ model: [`${DEFAULT_PROVIDER_ID}/gemini-4-carbon`] });
+
+		// 7. getShortcutConflict skips registering shortcut when occupied
+		const conflictHarness = createMockOmpApi();
+		const conflictShortcuts = new Set<string>();
+		instance.register({
+			...conflictHarness.api,
+			getShortcutConflict: () => ({ kind: "keybinding" }),
+			registerShortcut: s => {
+				conflictShortcuts.add(s);
+			},
+		});
+		expect(conflictShortcuts.has(DEFAULT_PANEL_SHORTCUT)).toBe(false);
+
+		await instance.shutdown();
+	});
+
+	test("wires real AntigravityEngine callbacks (onSessionTitle, onPlanUpdate, onWorkingStatus, onAvailableCommands) and guards subagents", async () => {
+		const rootDir = makeTempDir("omp-agy-w2b-callbacks-");
+		const { runner } = createFakeRunner();
+
+		const fakeHostPool = {
+			stats: () => ({ totalHosts: 1, aliveHosts: 1, activeHosts: 1, totalInFlight: 0, totalQueued: 0, queuedRequests: 0, profiles: [] }),
+			async acquire(params: { handlers?: { onSessionUpdate?: (u: unknown) => void } }) {
+				let updateHandler = params.handlers?.onSessionUpdate;
+				return {
+					profileId: "default",
+					bindSession(_id: string, handlers?: { onSessionUpdate?: (u: unknown) => void }) {
+						if (handlers?.onSessionUpdate) updateHandler = handlers.onSessionUpdate;
+						return () => {};
+					},
+					release() {},
+					client: {
+						alive: true,
+						async authenticate() {},
+						async sessionNew() {
+							return { sessionId: "agy-cb-1", configOptions: [] };
+						},
+						async sessionLoad() {
+							return { sessionId: "agy-cb-1", configOptions: [] };
+						},
+						async sessionResume() {
+							return { sessionId: "agy-cb-1", configOptions: [] };
+						},
+						async sessionSetConfigOption() {
+							return [];
+						},
+						async sessionSetMode() {},
+						async sessionPrompt() {
+							updateHandler?.({
+								kind: "available_commands_update",
+								sessionId: "agy-cb-1",
+								commands: [{ name: "grill-me", description: "Design Q&A" }],
+							});
+							updateHandler?.({
+								kind: "session_info_update",
+								sessionId: "agy-cb-1",
+								title: "Refactor auth pipeline",
+							});
+							updateHandler?.({
+								kind: "plan",
+								sessionId: "agy-cb-1",
+								entries: [
+									{ content: "Audit routes", status: "completed" },
+									{ content: "Add tests", status: "in_progress" },
+								],
+							});
+							updateHandler?.({
+								kind: "agent_thought_chunk",
+								sessionId: "agy-cb-1",
+								text: "Thinking...",
+							});
+							updateHandler?.({
+								kind: "agent_message_chunk",
+								sessionId: "agy-cb-1",
+								text: "Done.",
+							});
+							return { stopReason: "end_turn" };
+						},
+						async sessionCancel() {},
+						async sessionClose() {},
+						async close() {},
+					},
+				};
+			},
+			async applySessionConfig() {
+				return { configOptions: [] };
+			},
+			async shutdownAll() {},
+		};
+
+		const instance = createAntigravityExtension({
+			rootDir,
+			runner,
+			hostPool: fakeHostPool as unknown as import("../src/core/acp-host-pool.ts").AcpHostPool,
+			disableAutoNxtPolicy: true,
+			env: { HOME: rootDir },
+		});
+
+		const sessionNames: string[] = [];
+		const harness = createMockOmpApi();
+		instance.register({
+			...harness.api,
+			getSessionName: () => undefined,
+			setSessionName: name => {
+				sessionNames.push(name);
+			},
+		});
+
+		const widgets: Array<{ key: string; content: OmpWidgetContent }> = [];
+		const workingMsgs: Array<string | undefined> = [];
+		const mainUi = createMockUiContext({
+			sessionId: "sess-cb-main",
+			agent: { kind: "main", id: "main", name: "main", depth: 0 },
+		});
+		mainUi.ctx.ui.setWidget = (key, content) => widgets.push({ key, content });
+		mainUi.ctx.ui.setWorkingMessage = msg => workingMsgs.push(msg);
+
+		await harness.events.get("session_start")?.[0]?.({}, mainUi.ctx);
+
+		const provider = harness.providers.get(DEFAULT_PROVIDER_ID)!;
+		const stream = provider.streamSimple(
+			{ ...provider.models[0]!, provider: DEFAULT_PROVIDER_ID, api: DEFAULT_API_ID },
+			{ messages: [{ role: "user", content: "run callbacks" }] },
+			{ sessionId: "sess-cb-main" },
+		);
+		await stream.result();
+
+		expect(sessionNames).toEqual(["Refactor auth pipeline"]);
+		expect(instance.getAvailableCommands("sess-cb-main").map(c => c.name)).toEqual(["grill-me"]);
+		expect(workingMsgs.some(m => typeof m === "string" && m.length > 0)).toBe(true);
+		expect(workingMsgs.at(-1)).toBeUndefined();
+
+		const planWidget = widgets.find(w => w.key === PLAN_WIDGET_KEY && typeof w.content === "function");
+		expect(planWidget).toBeDefined();
+		if (planWidget && typeof planWidget.content === "function") {
+			const rows = planWidget.content(
+				{ requestRender() {}, size: () => ({ columns: 80, rows: 24 }) },
+				{ bold: t => t, fg: (_c, t) => t },
+			).render(80);
+			expect(rows[0]).toContain("Antigravity Plan (1/2)");
+			expect(rows.some(r => r.includes("✓ Audit routes"))).toBe(true);
+			expect(rows.some(r => r.includes("▸ Add tests"))).toBe(true);
+		}
+
 		await instance.shutdown();
 	});
 });

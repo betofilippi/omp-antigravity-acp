@@ -6,9 +6,11 @@ import {
 import {
 	AgyModelCatalog,
 	STATIC_FALLBACK_MODELS,
+	getMeteredRateCard,
+	parseAgyModelsJson,
 	parseAgyModelsOutput,
 } from "../src/core/models.ts";
-import type { AcpSessionInfo, AgyCommandRunner } from "../src/core/types.ts";
+import type { AcpConfigOption, AcpSessionInfo, AgyCommandRunner } from "../src/core/types.ts";
 
 const LIVE_AGY_MODELS_TSV = [
 	"gemini-4-neon-high\tGemini 4 Neon (High)",
@@ -158,23 +160,67 @@ describe("parseAgyModelsOutput", () => {
 		expect(opus6?.maxTokens).toBe(64_000);
 		expect(slugMap.get("claude-opus-6")?.get("default")).toBe("claude-opus-6");
 	});
+
+	test("parseAgyModelsJson parses agy --output-format json models payload including Orchestrators and customModels", () => {
+		const jsonPayload = JSON.stringify({
+			status: "SUCCESS",
+			command: {
+				name: "models",
+				data: {
+					models: [
+						{ id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+						{ id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
+						{ id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+						{ id: "gemini-api://gemini-2.5-pro", label: "Custom Gemini 2.5 Pro" },
+					],
+				},
+			},
+		});
+
+		const parsed = parseAgyModelsJson(`[noise] booting ls\n${jsonPayload}\n`);
+		expect(parsed).not.toBeNull();
+		expect(parsed?.models.map(m => m.id)).toEqual([
+			"gemini-4-neon",
+			"gemini-pro-orchestrator-neon",
+			"gemini-api://gemini-2.5-pro",
+		]);
+		expect(parsed?.models[0]?.thinking?.efforts).toEqual(["low", "xhigh"]);
+		expect(parsed?.models[1]?.reasoning).toBe(false);
+		expect(parsed?.models[2]?.id).toBe("gemini-api://gemini-2.5-pro");
+		expect(parsed?.models[2]?.reasoning).toBe(false);
+
+		// Invalid / plain text returns null from parseAgyModelsJson, while parseAgyModelsOutput falls back cleanly.
+		expect(parseAgyModelsJson(LIVE_AGY_MODELS_TSV)).toBeNull();
+		expect(parseAgyModelsOutput(jsonPayload).models).toHaveLength(3);
+	});
 });
 
 describe("AgyModelCatalog", () => {
-	test("discovers via injectable runner with AGY_CLI_DISABLE_AUTO_UPDATE=true and falls back on errors", async () => {
+	test("discovers via agy --output-format json models (flag BEFORE models), enforces TTL/minSpacing, and falls back on errors", async () => {
 		let calls = 0;
 		let capturedEnv: Record<string, string | undefined> = {};
+		const capturedArgs: string[][] = [];
 		let nowMs = 10_000;
 
 		const runner: AgyCommandRunner = {
 			async exec(_binary, args, options) {
 				calls += 1;
 				capturedEnv = options.env;
-				expect(args).toEqual(["models"]);
+				capturedArgs.push([...args]);
 				if (calls === 1) {
 					return {
 						exitCode: 0,
-						stdout: "gemini-5-future-low\tGemini 5 Future (Low)\ngemini-5-future-xhigh\tGemini 5 Future (XHigh)\n",
+						stdout: JSON.stringify({
+							command: {
+								name: "models",
+								data: {
+									models: [
+										{ id: "gemini-5-future-low", label: "Gemini 5 Future (Low)" },
+										{ id: "gemini-5-future-xhigh", label: "Gemini 5 Future (XHigh)" },
+									],
+								},
+							},
+						}),
 						stderr: "",
 					};
 				}
@@ -186,6 +232,7 @@ describe("AgyModelCatalog", () => {
 			runner,
 			clock: { now: () => nowMs },
 			cacheTtlMs: 60_000,
+			minSpacingMs: 30_000,
 		});
 
 		// Pre-seeded with static fallback before discover().
@@ -193,6 +240,7 @@ describe("AgyModelCatalog", () => {
 
 		const discovered = await catalog.discover();
 		expect(calls).toBe(1);
+		expect(capturedArgs[0]).toEqual(["--output-format", "json", "models"]);
 		expect(capturedEnv[AGY_DISABLE_AUTO_UPDATE_ENV_KEY]).toBe(AGY_DISABLE_AUTO_UPDATE_ENV_VALUE);
 		expect(discovered.map(m => m.id)).toEqual(["gemini-5-future"]);
 
@@ -201,10 +249,44 @@ describe("AgyModelCatalog", () => {
 		await catalog.discover();
 		expect(calls).toBe(1);
 
-		// Failing forced refresh retains last good catalog without throwing.
+		// Forced refresh within minSpacingMs (10s < 30s) is throttled (#1884 protection).
+		await catalog.discover({ force: true });
+		expect(calls).toBe(1);
+
+		// Failing forced refresh after minSpacingMs retains last good catalog without throwing.
+		nowMs += 25_000;
 		const afterFail = await catalog.discover({ force: true });
 		expect(calls).toBe(2);
 		expect(afterFail.map(m => m.id)).toEqual(["gemini-5-future"]);
+	});
+
+	test("discover() falls back cleanly to plain-text `agy models` when older CLI rejects --output-format before models", async () => {
+		const seenArgs: string[][] = [];
+		const runner: AgyCommandRunner = {
+			async exec(_binary, args) {
+				seenArgs.push([...args]);
+				if (args[0] === "--output-format") {
+					return {
+						exitCode: 2,
+						stdout: "",
+						stderr: "flag provided but not defined: -output-format",
+					};
+				}
+				return {
+					exitCode: 0,
+					stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+					stderr: "",
+				};
+			},
+		};
+
+		const catalog = new AgyModelCatalog({ runner });
+		const discovered = await catalog.discover();
+		expect(seenArgs).toEqual([
+			["--output-format", "json", "models"],
+			["models"],
+		]);
+		expect(discovered.map(m => m.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator"]);
 	});
 
 	test("discover() preserves scrubbed options.env without spreading host process.env underneath", async () => {
@@ -226,7 +308,7 @@ describe("AgyModelCatalog", () => {
 				},
 			};
 
-			const catalog = new AgyModelCatalog({ runner });
+			const catalog = new AgyModelCatalog({ runner, minSpacingMs: 0 });
 			await catalog.discover({
 				env: {
 					PATH: "/usr/bin",
@@ -268,7 +350,7 @@ describe("AgyModelCatalog", () => {
 			},
 		};
 
-		const catalog = new AgyModelCatalog({ runner });
+		const catalog = new AgyModelCatalog({ runner, minSpacingMs: 0 });
 
 		const p1 = catalog.discover();
 		const p2 = catalog.discover();
@@ -418,5 +500,164 @@ describe("AgyModelCatalog", () => {
 		expect(orchResolved.thoughtLevel).toBeUndefined();
 		// "plan" is not in agySession.modes.availableModes so modeUpdate is omitted cleanly.
 		expect(orchResolved.modeUpdate).toBeUndefined();
+	});
+
+	test("syncFromAcpConfigOptions updates catalog without spawning agy models and handles Orchestrators & customModels", async () => {
+		let execCalls = 0;
+		let nowMs = 50_000;
+		const runner: AgyCommandRunner = {
+			async exec() {
+				execCalls += 1;
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+		};
+
+		const catalog = new AgyModelCatalog({
+			runner,
+			clock: { now: () => nowMs },
+			cacheTtlMs: 60_000,
+		});
+
+		const liveConfigOptions: AcpConfigOption[] = [
+			{
+				id: "model",
+				category: "model",
+				currentValue: "gemini-4-neon",
+				options: [
+					{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+					{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+					{ value: "gemini-api://gemini-2.5-pro", name: "Custom Gemini 2.5 Pro" },
+				],
+			},
+			{
+				id: "thought_level",
+				category: "thought_level",
+				currentValue: "high",
+				options: [
+					{ value: "low" },
+					{ value: "medium" },
+					{ value: "high" },
+					{ value: "xhigh" },
+				],
+			},
+		];
+
+		expect(catalog.syncFromAcpConfigOptions(liveConfigOptions)).toBe(true);
+		expect(catalog.getModels().map(m => m.id)).toEqual([
+			"gemini-4-neon",
+			"gemini-pro-orchestrator-neon",
+			"gemini-api://gemini-2.5-pro",
+		]);
+
+		// Subsequent non-forced discover() within TTL reuses warm ACP catalog with ZERO subprocess spawns!
+		nowMs += 10_000;
+		await catalog.discover();
+		expect(execCalls).toBe(0);
+
+		// Switching active model to Orchestrator (no thought_level option) keeps gemini-4-neon's thinking intact.
+		const orchestratorConfigOptions: AcpConfigOption[] = [
+			{
+				id: "model",
+				category: "model",
+				currentValue: "gemini-pro-orchestrator-neon",
+				options: [
+					{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+					{ value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+					{ value: "gemini-api://gemini-2.5-pro", name: "Custom Gemini 2.5 Pro" },
+				],
+			},
+		];
+		expect(catalog.syncFromAcpConfigOptions(orchestratorConfigOptions)).toBe(true);
+		expect(catalog.getModel("gemini-pro-orchestrator-neon")?.reasoning).toBe(false);
+		expect(catalog.getModel("gemini-4-neon")?.thinking?.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+
+		// Custom model `gemini-api://...` resolves cleanly with provider prefix stripped & URI preserved.
+		const customSpec = catalog.resolveForTurn("antigravity-native/gemini-api://gemini-2.5-pro", "high");
+		expect(customSpec.baseId).toBe("gemini-api://gemini-2.5-pro");
+		expect(customSpec.modelSlug).toBe("gemini-api://gemini-2.5-pro");
+		expect(customSpec.effort).toBeUndefined();
+
+		// When ACP configOptions has no thought_level option, resolveAcpConfigValues omits thought_level cleanly.
+		const customSession: AcpSessionInfo = {
+			sessionId: "sess-custom",
+			configOptions: orchestratorConfigOptions,
+		};
+		const customResolved = catalog.resolveAcpConfigValues(customSession, customSpec);
+		expect(customResolved.configUpdates).toEqual([
+			{ configId: "model", value: "gemini-api://gemini-2.5-pro" },
+		]);
+		expect(customResolved.thoughtLevel).toBeUndefined();
+
+		// Even if a reasoning spec is paired with a session whose configOptions lacks thought_level, omit thought_level!
+		const neonSpec = catalog.resolveForTurn("gemini-4-neon", "xhigh");
+		const neonOnNoThoughtSession = catalog.resolveAcpConfigValues(customSession, neonSpec);
+		expect(neonOnNoThoughtSession.configUpdates).toEqual([
+			{ configId: "model", value: "gemini-4-neon" },
+		]);
+		expect(neonOnNoThoughtSession.thoughtLevel).toBeUndefined();
+
+		// Custom model with explicit thought_level option in config_option_update supports effort without corrupting URI slug.
+		expect(
+			catalog.syncFromAcpConfigOptions([
+				{ id: "model", currentValue: "gemini-api://gemini-2.5-pro" },
+				{
+					id: "thought_level",
+					currentValue: "xhigh",
+					options: [{ value: "low" }, { value: "high" }, { value: "xhigh" }, { value: "max" }],
+				},
+			]),
+		).toBe(true);
+		const customReasoningSpec = catalog.resolveForTurn("gemini-api://gemini-2.5-pro:max");
+		expect(customReasoningSpec.modelSlug).toBe("gemini-api://gemini-2.5-pro");
+		expect(customReasoningSpec.effort).toBe("max");
+
+		// Canonical ACP v1 modes (`accept-edits`, `auto`) match legacy aliases (`auto_edit`, `yolo`) cleanly.
+		const canonicalModeSession: AcpSessionInfo = {
+			sessionId: "sess-canonical",
+			configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+			modes: {
+				currentModeId: "default",
+				availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "auto" }, { id: "plan" }],
+			},
+		};
+		expect(catalog.resolveAcpConfigValues(canonicalModeSession, neonSpec, "auto_edit").modeUpdate).toBe("accept-edits");
+		expect(catalog.resolveAcpConfigValues(canonicalModeSession, neonSpec, "yolo").modeUpdate).toBe("auto");
+	});
+});
+
+describe("getMeteredRateCard", () => {
+	test("returns realistic USD/1M rates ONLY for metered billingClass and ZERO_COST for subscription", () => {
+		// Subscription (default or explicit) ALWAYS stays 0.
+		expect(getMeteredRateCard("gemini-4-neon")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(getMeteredRateCard("gemini-4-neon", "subscription")).toEqual({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+		});
+		expect(getMeteredRateCard("claude-opus-5-5", "subscription")).toEqual({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+		});
+
+		// Metered billingClass returns realistic positive USD/1M token rates.
+		const neonMetered = getMeteredRateCard("antigravity-native/gemini-4-neon-xhigh", "metered");
+		expect(neonMetered.input).toBeGreaterThan(0);
+		expect(neonMetered.output).toBeGreaterThan(neonMetered.input);
+		expect(neonMetered.cacheRead).toBeGreaterThan(0);
+
+		const opusMetered = getMeteredRateCard("claude-opus-5-5", "metered");
+		expect(opusMetered.input).toBeGreaterThan(neonMetered.input);
+		expect(opusMetered.output).toBeGreaterThan(opusMetered.input);
+
+		const customFlash = getMeteredRateCard("gemini-api://gemini-2.5-flash", "metered");
+		expect(customFlash.input).toBeGreaterThan(0);
+		expect(customFlash.input).toBeLessThan(neonMetered.input);
+
+		// Returned objects are defensive clones.
+		neonMetered.input = 999;
+		expect(getMeteredRateCard("gemini-4-neon", "metered").input).not.toBe(999);
 	});
 });

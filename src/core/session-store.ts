@@ -35,7 +35,7 @@ interface PersistedSessionFile {
 }
 
 const VALID_EFFORTS = new Set<string>(["minimal", "low", "medium", "high", "xhigh", "max"]);
-const VALID_MODES = new Set<string>(["default", "auto_edit", "yolo", "plan"]);
+const VALID_MODES = new Set<string>(["default", "accept-edits", "auto", "auto_edit", "yolo", "plan"]);
 const DEFAULT_CLOCK: Clock = { now: () => Date.now() };
 const DEFAULT_MAX_ENTRIES = 500;
 const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -242,6 +242,7 @@ export class SessionStore {
 	}
 
 	list(): SessionBindingRecord[] {
+		this.#mergeDiskChangesIfModified();
 		const all: SessionBindingRecord[] = [];
 		for (const record of this.#records.values()) {
 			all.push(cloneRecord(record));
@@ -371,7 +372,7 @@ export class SessionStore {
 	#statDiskSig(): string | undefined {
 		try {
 			const st = fs.statSync(this.#filePath);
-			return `${st.mtimeMs}:${st.size}`;
+			return `${st.ino}:${st.mtimeMs}:${st.size}`;
 		} catch {
 			return undefined;
 		}
