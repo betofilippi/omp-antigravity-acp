@@ -341,10 +341,14 @@ describe("OMP Extension Provider Registration & Lifecycle", () => {
 		expect(report?.provider).toBe(DEFAULT_PROVIDER_ID);
 		expect(report?.limits.length).toBeGreaterThanOrEqual(4);
 
-		// Dynamic model discovery stamps extension apiId
+		// Dynamic model discovery stamps extension apiId on chat models and includes @image + @web capability rows
 		const dynamicModels = await provider?.fetchDynamicModels?.("agy-managed");
 		expect(dynamicModels?.length).toBeGreaterThan(0);
-		expect(dynamicModels?.every(m => m.api === DEFAULT_API_ID)).toBe(true);
+		const dynamicChatModels = dynamicModels?.filter(m => !m.kind || m.kind === "chat") ?? [];
+		expect(dynamicChatModels.length).toBeGreaterThan(0);
+		expect(dynamicChatModels.every(m => m.api === DEFAULT_API_ID)).toBe(true);
+		expect(dynamicModels?.some(m => m.kind === "image" && m.api === "google-generative-ai")).toBe(true);
+		expect(dynamicModels?.some(m => m.kind === "search" && m.id === "google" && m.api === "web-search")).toBe(true);
 
 		// CRITICAL: session_before_compact MUST NOT be registered by default!
 		expect(harness.events.has("session_before_compact")).toBe(false);
@@ -1571,7 +1575,11 @@ describe("Audit Hardening Regressions (OMP 19.4.1 Runtime, Subagents, Logout, Lo
 		expect(neon?.name).toBe("🧪 Gemini 4 Neon [teste]");
 
 		const dynamic = await provider?.fetchDynamicModels?.("agy-managed");
-		expect(dynamic?.every(m => m.id.endsWith("-teste") && m.name.startsWith("🧪 "))).toBe(true);
+		const dynamicNonSearch = dynamic?.filter(m => m.kind !== "search") ?? [];
+		expect(dynamicNonSearch.every(m => m.id.endsWith("-teste") && m.name.startsWith("🧪 "))).toBe(true);
+		const dynamicSearch = dynamic?.find(m => m.kind === "search");
+		expect(dynamicSearch?.id).toBe("google");
+		expect(dynamicSearch?.name.startsWith("🧪 ")).toBe(true);
 
 		// ModelCatalog resolves `-teste` back to canonical upstream agy slug
 		const resolved = instance.modelCatalog.resolveForTurn("gemini-4-neon-teste", "xhigh");

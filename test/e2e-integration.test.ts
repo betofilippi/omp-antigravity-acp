@@ -1127,8 +1127,10 @@ describe("Full-Stack E2E Integration (Real Core Stack + Multi-Session Fake agy A
 			await stack1.host.emit("session_start", {}, uiCtx1);
 
 			// Also exercise real AgyModelCatalog.discover() & real AgyUsageService against fake-agy CLI!
+			// 8 chat models + 2 universal capability models (@image + @web) = 10 total.
 			const discoveredModels = await stack1.provider.fetchDynamicModels?.("agy-managed");
-			expect(discoveredModels?.length).toBe(8);
+			expect(discoveredModels?.length).toBe(10);
+			expect(discoveredModels?.filter(m => !m.kind || m.kind === "chat").length).toBe(8);
 			const usageReport = await stack1.provider.usage?.fetchUsage({ provider: "antigravity-native" });
 			expect(usageReport?.limits.length).toBe(4);
 			expect(usageReport?.limits.find(l => l.id === "antigravity-native:3p-5h")?.window?.resetsAt).toBeUndefined();

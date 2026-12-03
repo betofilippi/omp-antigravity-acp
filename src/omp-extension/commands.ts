@@ -1359,5 +1359,12 @@ function renderHelpText(): string {
 		"  /agy steps <inline|cards|off>                Toggle native ACP step traces",
 		"  /agy silence <minutes|off>                   Configure quiet-turn warning interval",
 		"  /agy help                                    Show this help message",
+		"",
+		"Universal OMP capabilities (available to all models):",
+		"  @image  antigravity-image-generator          Native OMP `generate_image` via agy `image-generator`",
+		"  @web    google                               Native OMP `web_search` via agy `search_web`",
+		"  tools   antigravity_inspect_media            Read-only local audio/video/PDF/image analysis",
+		"          antigravity_research                 Read-only codebase/web research subagent",
+		"          antigravity_workflow                 Parallel/staged Python `run_workflow` orchestration",
 	].join("\n");
 }

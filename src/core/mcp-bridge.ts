@@ -7,6 +7,7 @@
  */
 
 import * as crypto from "node:crypto";
+import { BRIDGE_DELEGATION_TOOLS } from "./capabilities.ts";
 import {
 	AGY_MCP_HARD_TIMEOUT_MS,
 	BRIDGE_CLIENT_INFO,
@@ -37,6 +38,10 @@ const ACCEPTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 
 const LOWER_NATIVE_CORE_TOOLS: ReadonlySet<string> = new Set(
 	Array.from(NATIVE_AGY_CORE_TOOLS, name => name.toLowerCase()),
+);
+
+const LOWER_BRIDGE_DELEGATION_TOOLS: ReadonlySet<string> = new Set(
+	Array.from(BRIDGE_DELEGATION_TOOLS, name => name.toLowerCase()),
 );
 
 /**
@@ -141,6 +146,7 @@ export function filterAdditiveOmpTools(
 
 		if (trimmed === POLL_TOOL_NAME || lower === POLL_TOOL_NAME) continue;
 		if (isCoreNativeTool(trimmed)) continue;
+		if (BRIDGE_DELEGATION_TOOLS.has(trimmed) || LOWER_BRIDGE_DELEGATION_TOOLS.has(lower)) continue;
 		if (OPT_IN_HARNESS_TOOLS.has(lower) && !allowExtraLower.has(lower)) continue;
 		if (seen.has(trimmed)) continue;
 

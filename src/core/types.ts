@@ -29,10 +29,13 @@ export interface ModelCostConfig {
 	cacheWrite: number;
 }
 
+export type ModelKind = "chat" | "tiny" | "image" | "search" | "tts" | "stt" | "embedding" | "rerank" | "video" | "judge";
+
 export interface ProviderModelConfig {
 	id: string;
 	name: string;
 	api?: string;
+	kind?: ModelKind;
 	reasoning?: boolean;
 	thinking?: ModelThinkingConfig;
 	input: ("text" | "image")[];
@@ -630,6 +633,94 @@ export interface SessionBindingRecord {
 	lastSyncedTurnHash?: string;
 	lastCompactionHash?: string;
 	updatedAtMs: number;
+}
+
+// ============================================================================
+// OMP Image Generation & Web Search Provider Hook Contracts (Zero External Deps)
+// ============================================================================
+
+export interface OmpImageInput {
+	data: string;
+	mimeType: string;
+}
+
+export interface OmpImageGenerationRequest {
+	prompt: string;
+	inputImages?: OmpImageInput[];
+	aspectRatio?: string;
+	imageSize?: string;
+	count?: number;
+}
+
+export interface OmpGeneratedImage {
+	data: string;
+	mimeType: string;
+	size?: string;
+	quality?: string;
+}
+
+export interface OmpImageGenerationResult {
+	images: OmpGeneratedImage[];
+	text?: string;
+	usage: MessageUsage;
+	model?: string;
+}
+
+export interface OmpImageGenerationOptions {
+	apiKey?: unknown;
+	fetch?: unknown;
+	signal?: AbortSignal;
+	carrier?: OmpModel;
+	sessionId?: string;
+}
+
+export interface OmpSearchSource {
+	title: string;
+	url: string;
+	snippet?: string;
+	publishedDate?: string;
+	ageSeconds?: number;
+	author?: string;
+}
+
+export interface OmpSearchCitation {
+	url: string;
+	title: string;
+	citedText?: string;
+}
+
+export interface OmpSearchUsage {
+	inputTokens?: number;
+	outputTokens?: number;
+	searchRequests?: number;
+	totalTokens?: number;
+}
+
+export interface OmpSearchResponse {
+	provider: string;
+	answer?: string;
+	sources: OmpSearchSource[];
+	citations?: OmpSearchCitation[];
+	searchQueries?: string[];
+	relatedQuestions?: string[];
+	usage?: OmpSearchUsage;
+	model?: string;
+	requestId?: string;
+	authMode?: string;
+}
+
+export interface OmpSearchParams {
+	query: string;
+	limit?: number;
+	recency?: "day" | "week" | "month" | "year";
+	systemPrompt?: string;
+	signal?: AbortSignal;
+	timeoutMs?: number;
+	maxOutputTokens?: number;
+	numSearchResults?: number;
+	temperature?: number;
+	model?: OmpModel;
+	sessionId?: string;
 }
 
 // ============================================================================

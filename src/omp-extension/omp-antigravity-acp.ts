@@ -10,6 +10,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AccountRouter } from "../core/account-router.ts";
 import { AcpHostPool } from "../core/acp-host-pool.ts";
+import {
+	AntigravityCapabilitiesService,
+	buildCapabilityModels,
+	getImageCapabilityModelId,
+	WEB_SEARCH_CATALOG_MODEL_ID,
+} from "../core/capabilities.ts";
 import { BRIDGE_CLIENT_INFO, classifyModelFamily } from "../core/compliance.ts";
 import { AntigravityEngine } from "../core/engine.ts";
 import { AgyModelCatalog } from "../core/models.ts";
@@ -30,7 +36,12 @@ import type {
 	BridgeLogger,
 	Clock,
 	OmpContext,
+	OmpImageGenerationOptions,
+	OmpImageGenerationRequest,
+	OmpImageGenerationResult,
 	OmpModel,
+	OmpSearchParams,
+	OmpSearchResponse,
 	OmpUsageProvider,
 	ProviderModelConfig,
 	QuotaSnapshot,
@@ -47,6 +58,7 @@ import {
 	type StepDisplayMode,
 } from "./commands.ts";
 import { tryLoadNxtPolicyAdapter } from "./nxt-policy-adapter.ts";
+import { registerAgyTools, type OmpRegisteredToolDefinition } from "./tools.ts";
 
 // ============================================================================
 // Constants
@@ -220,6 +232,12 @@ export interface OmpProviderRegistrationConfig {
 		context: OmpContext,
 		options?: SimpleStreamOptions,
 	) => AssistantMessageEventStream;
+	generateImage?: (
+		model: OmpModel,
+		request: OmpImageGenerationRequest,
+		options?: OmpImageGenerationOptions,
+	) => Promise<OmpImageGenerationResult>;
+	webSearch?: (params: OmpSearchParams) => Promise<OmpSearchResponse>;
 	usage?: OmpUsageProvider;
 	rules?: Record<string, unknown>;
 }
@@ -227,6 +245,7 @@ export interface OmpProviderRegistrationConfig {
 export interface OmpExtensionApi {
 	registerProvider(name: string, config: OmpProviderRegistrationConfig): void;
 	unregisterProvider?(name: string): void;
+	registerTool?(tool: OmpRegisteredToolDefinition): void;
 	registerCommand(name: string, options: OmpRegisteredCommandOptions): void;
 	getCommands?(): Array<{ name: string }>;
 	on(
@@ -311,6 +330,7 @@ export interface AntigravityExtensionInstance {
 	readonly modelCatalog: AgyModelCatalog;
 	readonly sessionStore: SessionStore;
 	readonly engine: AntigravityEngineLike;
+	readonly capabilities: AntigravityCapabilitiesService;
 	readonly policyAdapters: readonly RouterPolicyAdapter[];
 	readonly interceptCompaction: boolean;
 	register(pi: OmpExtensionApi): void;
@@ -913,6 +933,17 @@ export function createAntigravityExtension(
 			},
 		});
 
+	const capabilities = new AntigravityCapabilitiesService({
+		accountRouter,
+		hostPool,
+		profileStore,
+		defaultCwd: () => lastActiveContext?.cwd ?? process.cwd(),
+		onInteractivePermissionRequest: async (req, ctxInfo) =>
+			await resolvePermission(req, { ...ctxInfo, approvalMode: defaultApprovalMode }),
+		clock: options.clock,
+		logger: options.logger,
+	});
+
 	const usageProvider: OmpUsageProvider = usageService.createOmpUsageProvider(
 		providerId,
 		(accountId?: string) => {
@@ -985,7 +1016,11 @@ export function createAntigravityExtension(
 	};
 
 	const register = (pi: OmpExtensionApi): void => {
-		const staticModels = stampModelApi(modelCatalog.getModels(), apiId, testModelTag);
+		const capabilityModels = buildCapabilityModels(testModelTag);
+		const staticModels = [
+			...stampModelApi(modelCatalog.getModels(), apiId, testModelTag),
+			...capabilityModels,
+		];
 
 		pi.registerProvider(providerId, {
 			api: apiId,
@@ -1000,8 +1035,14 @@ export function createAntigravityExtension(
 					binaryPath,
 					env: probeEnv,
 				});
-				return stampModelApi(discovered, apiId, testModelTag);
+				return [
+					...stampModelApi(discovered, apiId, testModelTag),
+					...buildCapabilityModels(testModelTag),
+				];
 			},
+			generateImage: (model, request, imgOptions) =>
+				capabilities.generateImage(model, request, imgOptions),
+			webSearch: params => capabilities.webSearch(params),
 			streamSimple: (model, context, streamOptions) => {
 				const sessionId = streamOptions?.sessionId;
 				const sessionCtx =
@@ -1054,8 +1095,12 @@ export function createAntigravityExtension(
 				"pricing-status": "included",
 				"preserves-max-output-tokens": false,
 				"requires-native-tools": true,
+				"image-model": getImageCapabilityModelId(testModelTag),
+				"web-search-model": WEB_SEARCH_CATALOG_MODEL_ID,
 			},
 		});
+
+		registerAgyTools(pi, capabilities);
 
 		registerAgyCommands(pi, {
 			providerId,
@@ -1140,6 +1185,7 @@ export function createAntigravityExtension(
 		modelCatalog,
 		sessionStore,
 		engine,
+		capabilities,
 		policyAdapters,
 		interceptCompaction,
 		register,
